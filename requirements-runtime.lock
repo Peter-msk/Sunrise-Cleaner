@@ -1,0 +1,3 @@
+# Sunrise Cleaner v3.7.1 runtime lock.
+# Pillow is required for the high-quality supersampled 3D drive-capacity donut.
+Pillow==12.3.0
