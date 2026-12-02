@@ -191,8 +191,10 @@ def build_recommendation_diagnosis_text(diagnostics, space_recovery=None, direct
 
 def begin_cleanup_search(app, dialog=None) -> bool:
     """Switch the selected cleanup-search action into the main workflow now."""
-    worker = getattr(app, "worker", None)
-    if worker is not None and worker.is_alive():
+    from system_optimizer.ui.state import operation_running
+    if closing(app):
+        return False
+    if operation_running(app):
         mb.showwarning("작업 실행 중", "현재 작업이 끝난 뒤 정리 후보 검색을 다시 시작하세요.", parent=dialog or app)
         return False
     try:
@@ -214,6 +216,10 @@ def begin_cleanup_search(app, dialog=None) -> bool:
     return True
 
 
+from system_optimizer.ui.state import operation_running, actual_operation_running
+from system_optimizer.ui.task_lifecycle import closing, registry, start_worker, post_ui
+
+
 class DriveRecommendationDialog(tk.Toplevel):
     def __init__(self, app) -> None:
         super().__init__(app)
@@ -228,6 +234,8 @@ class DriveRecommendationDialog(tk.Toplevel):
         self.recommendations: list[DriveRecommendation] = list(getattr(app, "drive_recommendations", []) or [])
         self.vars: list[tuple[DriveRecommendation, tk.BooleanVar]] = []
         self.worker: threading.Thread | None = None
+        self._task = None
+        self._close_requested = False
         self.cancel_token = threading.Event()
         self.results: list[DriveMaintenanceResult] = []
         self._deferred_cleanup = False
@@ -509,12 +517,19 @@ class DriveRecommendationDialog(tk.Toplevel):
         self.result_text.configure(state="disabled")
 
     def _append_result(self, text: str) -> None:
+        if not self.winfo_exists():
+            return
         self.result_text.configure(state="normal")
         self.result_text.insert("end", text + "\n")
         self.result_text.see("end")
         self.result_text.configure(state="disabled")
 
     def _run_selected(self) -> None:
+        if closing(self.app):
+            return
+        if operation_running(self.app):
+            mb.showinfo("작업 실행 중", "현재 작업이 끝난 뒤 다시 실행하세요.", parent=self)
+            return
         selected = self._selected_items()
         if not selected:
             mb.showwarning("권장 보완", "실행할 권장 항목을 하나 이상 선택하세요.", parent=self)
@@ -551,6 +566,8 @@ class DriveRecommendationDialog(tk.Toplevel):
                     return
                 allow_restart_schedule = bool(choice)
 
+        if operation_running(self.app):
+            return
         self.btn_run.configure(state="disabled")
         self.btn_close.configure(state="disabled")
         self.status_var.set("실행 중 · 선택한 보완 작업을 순서대로 진행합니다")
@@ -558,48 +575,63 @@ class DriveRecommendationDialog(tk.Toplevel):
         self.result_success_var.set("0건")
         self.result_failed_var.set("0건")
         self.result_restart_var.set("0건")
-        self.cancel_token.clear()
+        self.cancel_token = threading.Event()
+        token = self.cancel_token
         self.results = []
         self._deferred_cleanup = any(item.key == "rerun_cleanup_scan" for item in selected)
         self._replace_result_text("선택한 보완 작업을 시작합니다.\n")
 
         def logger(level: str, text: str) -> None:
             self.app.logger.log(text, level)
-            try:
-                self.after(0, self._append_result, text)
-            except Exception:
-                pass
+            post_ui(self.app, self._append_result, text)
 
         def progress(done: int, total: int, label: str) -> None:
             pct = min(max((float(done) / float(max(1, total))) * 100.0, 0.0), 100.0)
-            try:
-                self.after(0, self._apply_progress, pct, label)
-            except Exception:
-                pass
+            post_ui(self.app, self._apply_progress, pct, label)
 
         def worker() -> None:
-            results = execute_drive_recommendations(
-                selected,
-                self.cancel_token,
-                logger,
-                progress,
-                allow_restart_schedule=allow_restart_schedule,
-            )
             try:
-                self.after(0, self._finalize, results)
-            except Exception:
-                pass
+                results = execute_drive_recommendations(
+                    selected, token, logger, progress, allow_restart_schedule=allow_restart_schedule,
+                )
+            except Exception as exc:
+                post_ui(self.app, self._worker_failed, str(exc), terminal=True)
+            else:
+                post_ui(self.app, self._finalize, results, terminal=True)
 
-        self.worker = threading.Thread(target=worker, daemon=True)
-        self.worker.start()
+        self.worker = threading.Thread(target=worker, daemon=False)
+        try:
+            self._task = start_worker(self.app, self.worker, "드라이브 권장 보완", cancel=token, pending_ui=True)
+        except Exception as exc:
+            self._worker_failed(str(exc))
+
+    def _worker_failed(self, message):
+        registry(self.app).finish(self._task)
+        self._task = None
+        self.worker = None
+        if not self.winfo_exists():
+            return
+        self.btn_close.configure(state="normal")
+        self._sync_run_button()
+        self.status_var.set("실행 실패 · " + message)
+        if self._close_requested:
+            self.destroy()
 
     def _apply_progress(self, pct: float, label: str) -> None:
+        if not self.winfo_exists():
+            return
         self.progress["value"] = pct
         self.status_var.set(f"실행 중 · {label}")
 
     def _finalize(self, results: list[DriveMaintenanceResult]) -> None:
+        registry(self.app).finish(self._task)
+        self._task = None
+        self.worker = None
+        if not self.winfo_exists():
+            return
         self.results = list(results)
-        self.progress["value"] = 100.0
+        if not self.cancel_token.is_set():
+            self.progress["value"] = 100.0
         success = sum(1 for item in results if item.status in _SUCCESS_STATES)
         failed = sum(1 for item in results if item.status not in _SUCCESS_STATES)
         scheduled = sum(1 for item in results if item.status == "scheduled")
@@ -617,24 +649,31 @@ class DriveRecommendationDialog(tk.Toplevel):
             marker = "완료" if item.status in _SUCCESS_STATES else "확인 필요"
             lines.append(f"[{marker}] {item.title} · {item.summary}")
         self._replace_result_text("\n".join(lines) + "\n")
-        self.status_var.set("완료 · 실행 결과를 확인하세요" if not failed else "완료 · 일부 항목은 확인이 필요합니다")
         self.btn_close.configure(state="normal")
         self._sync_run_button()
+        self.status_var.set("중지됨 · 현재까지 결과를 확인하세요" if self.cancel_token.is_set() else "완료 · 실행 결과를 확인하세요" if not failed else "완료 · 일부 항목은 확인이 필요합니다")
 
-        if self._deferred_cleanup and any(item.key == "rerun_cleanup_scan" and item.status == "deferred" for item in results):
+        if self._close_requested:
+            self.destroy()
+            return
+        if not closing(self.app) and not self.cancel_token.is_set() and self._deferred_cleanup and any(item.key == "rerun_cleanup_scan" and item.status == "deferred" for item in results):
             self.status_var.set("선택한 보완 작업 완료 · 정리 후보 검색을 이어서 시작합니다")
             self.btn_close.configure(text="검색 화면으로 전환 중", state="disabled")
             self.after(350, self._start_deferred_cleanup)
 
     def _start_deferred_cleanup(self) -> None:
-        if self.worker and self.worker.is_alive():
+        if closing(self.app) or self._close_requested:
+            return
+        if actual_operation_running(self.app):
             self.after(50, self._start_deferred_cleanup)
             return
         begin_cleanup_search(self.app, self)
 
     def _on_close(self) -> None:
-        if self.worker and self.worker.is_alive():
-            mb.showinfo("드라이브 권장 보완", "시스템 보완 작업이 진행 중입니다. 완료 후 창을 닫을 수 있습니다.", parent=self)
+        if self._task is not None or (self.worker and self.worker.is_alive()):
+            self._close_requested = True
+            self.cancel_token.set()
+            self.status_var.set("중지 요청 · 안전한 종료를 기다립니다")
             return
         self.destroy()
 

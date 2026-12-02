@@ -12,6 +12,7 @@ from system_optimizer.core.diagnostic_results_export import (
     export_diagnostic_results_json,
 )
 from system_optimizer.ui.popup_chrome import create_popup_window
+from system_optimizer.ui.state import operation_running, ensure_operation_idle
 from system_optimizer.utils.paths import get_desktop_path
 
 
@@ -212,6 +213,8 @@ class DiagnosticResultsDialog:
         self._export("json")
 
     def _export(self, kind: str) -> None:
+        if not ensure_operation_idle(self.app, self.window):
+            return
         rows = self._visible_rows()
         if not rows:
             messagebox.showinfo("내보내기", "현재 필터 조건에 내보낼 결과가 없습니다.", parent=self.window)
@@ -226,7 +229,7 @@ class DiagnosticResultsDialog:
             defaultextension=ext,
             filetypes=((f"{kind.upper()} 파일", f"*{ext}"),),
         )
-        if not path:
+        if not path or operation_running(self.app):
             return
         try:
             created = export_diagnostic_results_csv(path, rows) if kind == "csv" else export_diagnostic_results_json(path, rows)

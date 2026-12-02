@@ -7,6 +7,7 @@ from tkinter import messagebox
 from system_optimizer.config import COLORS
 from system_optimizer.core.workflow_contracts import WorkflowOptions
 from system_optimizer.ui.dashboard_detail import refresh_dashboard_detail
+from system_optimizer.ui.dashboard_refresh import refresh_dashboard_selection
 from system_optimizer.ui.dashboard_workspace import refresh_dashboard, show_dashboard_tab
 from system_optimizer.ui.drive_analysis_panel import build_drive_analysis_panel
 
@@ -96,8 +97,8 @@ def bind_dashboard_refresh(app) -> None:
     """Bind option changes to one coalesced dashboard refresh per idle turn.
 
     Several profile/drive toggles can change together. Scheduling a full refresh
-    for each trace rebuilt disk usage labels and the detail donut repeatedly,
-    causing avoidable UI churn. The dashboard now owns one pending idle refresh.
+    for each trace rebuilt unrelated history and result widgets. Selection-only
+    refresh owns one pending idle callback; full refresh remains explicit.
     """
     app._dashboard_refresh_after = None
 
@@ -105,7 +106,7 @@ def bind_dashboard_refresh(app) -> None:
         app._dashboard_refresh_after = None
         try:
             if app.winfo_exists():
-                app.refresh_dashboard(refresh_disk_usage=False)
+                refresh_dashboard_selection(app)
         except tk.TclError:
             return
 
@@ -117,6 +118,12 @@ def bind_dashboard_refresh(app) -> None:
         except tk.TclError:
             app._dashboard_refresh_after = None
 
+    def refresh_history_status(*_args) -> None:
+        status = getattr(app, "dashboard_history_status_var", None)
+        if status is not None:
+            status.set(str(app.workflow_status_var.get() or "대기"))
+
+    app.workflow_status_var.trace_add("write", refresh_history_status)
     app.request_dashboard_refresh = request_dashboard_refresh
     for variable in app.disk_health_drive_vars.values():
         variable.trace_add("write", request_dashboard_refresh)
@@ -127,7 +134,7 @@ def bind_dashboard_refresh(app) -> None:
         app.opt_auto, app.opt_space_recovery, app.opt_selectable, app.opt_programs,
         app.opt_disk, app.opt_disk_health, app.opt_disk_fragmentation,
         app.opt_security_scan, app.opt_performance_test, app.opt_system_diagnostics,
-        app.opt_file_analysis,
+        app.opt_file_analysis, app.opt_print_queue, app.opt_update_residue,
     )
     for variable in option_vars:
         variable.trace_add("write", request_dashboard_refresh)

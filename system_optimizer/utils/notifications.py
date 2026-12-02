@@ -78,7 +78,7 @@ def show_windows_notification(title: str, message: str, hwnd: int | None = None,
             except Exception:
                 pass
 
-        threading.Thread(target=_cleanup, daemon=True).start()
+        threading.Thread(target=_cleanup, name="SunriseNotificationCleanup", daemon=True).start()
         return ok
     except Exception:
         return False

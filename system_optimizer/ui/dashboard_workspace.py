@@ -6,8 +6,8 @@ from system_optimizer.config import COLORS
 from system_optimizer.ui.dashboard_icons import get_icon, icon_button_kwargs
 from system_optimizer.ui.dashboard_style import STYLE
 from system_optimizer.ui.dashboard_surfaces import CARD_BORDER, make_surface
-from system_optimizer.ui.dashboard_responsive import apply_workspace_responsive_widths, set_workspace_mode
-from system_optimizer.ui.dashboard_refresh import refresh_dashboard
+from system_optimizer.ui.dashboard_responsive import apply_workspace_responsive_widths, set_workspace_mode, set_cleanup_mode, apply_status_page_width
+from system_optimizer.ui.dashboard_refresh import refresh_dashboard, refresh_status_pages
 from system_optimizer.ui.home_page import build_home_page, refresh_home_page
 from system_optimizer.ui.dashboard_drive_page import build_drive_page as _build_drive_page
 from system_optimizer.ui.dashboard_drive_table import (
@@ -152,15 +152,26 @@ def build_dashboard_workspace(app, parent: tk.Widget) -> tk.Frame:
     _build_summary_row(app, workspace)
     _outer, stack = _build_tabs(app, workspace)
     _build_drive_page(app, stack)
-    _build_cleanup_page(app, stack)
-    _build_health_page(app, stack)
-    _build_history_page(app, stack)
     build_home_page(app, workspace)
     return workspace
 
 
 def show_dashboard_tab(app, key: str, *, refresh: bool = True) -> None:
-    pages = getattr(app, "dashboard_pages", {})
+    pages = app.dashboard_pages
+    # Only the home and drive trees are needed by startup. The other pages
+    # have their own builders and use the existing live workflow state.
+    builders = {"cleanup": _build_cleanup_page, "health": _build_health_page,
+                "history": _build_history_page}
+    if key not in pages and key in builders:
+        builders[key](app, app.dashboard_stack)
+        if key == "cleanup":
+            set_cleanup_mode(app, getattr(app, "_dashboard_mode", "normal"))
+        else:
+            refresh_status_pages(app, page=key)
+            label = getattr(app, f"dashboard_{key}_text_label")
+            # The fixed root does not resize when a lazy page is first mapped.
+            # Its own text container must establish the final wrap width.
+            label.master.bind("<Configure>", lambda _event, k=key, w=label: apply_status_page_width(app, k, w), add="+")
     if key not in pages:
         key = "home"
 

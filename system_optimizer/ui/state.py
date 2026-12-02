@@ -15,13 +15,41 @@ from system_optimizer.core.settings_store import load_settings
 from system_optimizer.ui.localization import normalize_language
 
 
+from system_optimizer.ui.task_lifecycle import registry, closing
+
+
+def operation_running(app) -> bool:
+    return closing(app) or bool(vars(app).get("_mandatory_gate_pending", False)) or actual_operation_running(app)
+
+
+def actual_operation_running(app) -> bool:
+    """Main operation remains busy until its terminal UI event is consumed."""
+    return registry(app).busy() or any(bool(getattr(app, name, False)) for name in (
+        "workflow_running", "drive_cleanup_running", "defender_scan_running",
+    )) or any(worker is not None and worker.is_alive() for worker in (
+        getattr(app, "worker", None), getattr(app, "drive_cleanup_worker", None),
+    ))
+
+
+def ensure_operation_idle(app, parent=None) -> bool:
+    if closing(app):
+        return False
+    if not operation_running(app):
+        return True
+    from tkinter import messagebox
+    messagebox.showinfo("작업 실행 중", "현재 작업이 안전하게 끝난 뒤 다시 실행하세요.", parent=parent or app)
+    return False
+
+
 def initialize_app_state(app) -> None:
+    registry(app)
     saved_settings = load_settings()
     app.ui_queue: "queue.Queue[tuple[str, object]]" = queue.Queue()
     app.logger = Logger(app.ui_queue)
     app.cancel_token = threading.Event()
     app.worker: Optional[threading.Thread] = None
     app.workflow: Optional[WorkflowManager] = None
+    app.workflow_running = False
     app.last_records: list[DeleteRecord] = []
     app.run_mode_var = tk.StringVar(value="기본 실행")
     app.selection_summary_var = tk.StringVar(value="선택 작업 계산 중")

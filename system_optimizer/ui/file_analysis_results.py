@@ -15,6 +15,7 @@ from system_optimizer.core.file_analysis_export import (
 )
 from system_optimizer.ui.drive_action_style import ACTION_CARD_BG, make_drive_action_button
 from system_optimizer.ui.popup_chrome import create_popup_window
+from system_optimizer.ui.state import operation_running, ensure_operation_idle
 from system_optimizer.utils.filesystem import format_size
 from system_optimizer.utils.paths import get_desktop_path, open_path_with_default_app, reveal_in_explorer
 
@@ -460,6 +461,8 @@ class FileAnalysisResultsDialog:
         self.status_var.set(f"경로를 복사했습니다: {path}")
 
     def export_csv(self) -> None:
+        if not ensure_operation_idle(self.app, self.window):
+            return
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         initial = f"Sunrise_Cleaner_File_Analysis_{stamp}.csv"
         path = filedialog.asksaveasfilename(
@@ -470,7 +473,7 @@ class FileAnalysisResultsDialog:
             defaultextension=".csv",
             filetypes=(("CSV 파일", "*.csv"),),
         )
-        if not path:
+        if not path or operation_running(self.app):
             return
         try:
             created = export_file_analysis_csv(path, self.result)

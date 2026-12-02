@@ -45,43 +45,7 @@ def set_workspace_mode(app, mode: str) -> None:
             button.configure(font=("Malgun Gothic", STYLE.action_font_size, "bold"), padx=7 if minimum_floor else 10, pady=5 if minimum_floor else 7)
         except tk.TclError:
             pass
-    # Cleanup options are compact plus/check selector rows. Keep their natural
-    # height and uniform row gap; spare card height stays below the top-aligned
-    # option list and above its always-visible selection summary.
-    for card in getattr(app, "dashboard_cleanup_groups", {}).values():
-        try:
-            title_label = card.sunrise_cleanup_title
-            description_label = card.sunrise_cleanup_description
-            items = card.sunrise_cleanup_items
-            title_label.configure(font=("Malgun Gothic", STYLE.section_title_font_size_laptop if laptop else STYLE.section_title_font_size, "bold"))
-            title_label.pack_configure(padx=7 if minimum_floor else 8, pady=(3, 0))
-            if laptop or vertical_compact:
-                description_label.pack_forget()
-            elif description_label.winfo_manager():
-                description_label.pack_configure(fill="x", padx=8, pady=(0, 2))
-            else:
-                description_label.pack(fill="x", padx=8, pady=(0, 2))
-            items.grid_configure(padx=6 if minimum_floor else 7, pady=(1, 1))
-            for button in getattr(card, "sunrise_cleanup_checks", ()):
-                option_row = int(button.grid_info().get("row", 0))
-                items.grid_rowconfigure(option_row, weight=0)
-            hint_label = getattr(card, "sunrise_cleanup_hint", None)
-            if hint_label is not None:
-                if vertical_compact:
-                    hint_label.grid_remove()
-                elif not hint_label.winfo_manager():
-                    hint_label.grid(row=0, column=1, sticky="e")
-        except (tk.TclError, AttributeError):
-            pass
-    for button in getattr(app, "dashboard_cleanup_option_buttons", ()):
-        try:
-            button.configure(
-                font=("Malgun Gothic", STYLE.action_font_size_laptop if laptop else STYLE.action_font_size, "bold"),
-                pady=1,
-                padx=7 if minimum_floor else 9 if laptop else 10,
-            )
-        except tk.TclError:
-            pass
+    set_cleanup_mode(app, mode)
     drive_action_description = getattr(app, "dashboard_drive_action_description", None)
     if drive_action_description is not None:
         try:
@@ -192,6 +156,44 @@ def set_workspace_mode(app, mode: str) -> None:
             pass
 
 
+def set_cleanup_mode(app, mode: str) -> None:
+    laptop = mode == "laptop"
+    # Cleanup options are compact plus/check selector rows. Keep their natural
+    # height and uniform row gap; spare card height stays below the top-aligned
+    # option list and above its always-visible selection summary.
+    for card in getattr(app, "dashboard_cleanup_groups", {}).values():
+        try:
+            title_label = card.sunrise_cleanup_title
+            description_label = card.sunrise_cleanup_description
+            items = card.sunrise_cleanup_items
+            title_label.configure(font=("Malgun Gothic", STYLE.section_title_font_size_laptop if laptop else STYLE.section_title_font_size, "bold"))
+            title_label.pack_configure(padx=8, pady=(3, 0))
+            if laptop:
+                description_label.pack_forget()
+            elif description_label.winfo_manager():
+                description_label.pack_configure(fill="x", padx=8, pady=(0, 2))
+            else:
+                description_label.pack(fill="x", padx=8, pady=(0, 2))
+            items.grid_configure(padx=7, pady=(1, 1))
+            for button in getattr(card, "sunrise_cleanup_checks", ()):
+                option_row = int(button.grid_info().get("row", 0))
+                items.grid_rowconfigure(option_row, weight=0)
+            hint_label = getattr(card, "sunrise_cleanup_hint", None)
+            if hint_label is not None and not hint_label.winfo_manager():
+                hint_label.grid(row=0, column=1, sticky="e")
+        except (tk.TclError, AttributeError):
+            pass
+    for button in getattr(app, "dashboard_cleanup_option_buttons", ()):
+        try:
+            button.configure(
+                font=("Malgun Gothic", STYLE.action_font_size_laptop if laptop else STYLE.action_font_size, "bold"),
+                pady=1,
+                padx=9 if laptop else 10,
+            )
+        except tk.TclError:
+            pass
+
+
 def apply_workspace_responsive_widths(app) -> None:
     """Rewrap text-heavy pages after the final window geometry is known."""
     apply_home_responsive_widths(app)
@@ -199,15 +201,18 @@ def apply_workspace_responsive_widths(app) -> None:
         ("history", getattr(app, "dashboard_history_text_label", None)),
         ("health", getattr(app, "dashboard_health_text_label", None)),
     ):
-        if label is None:
-            continue
-        try:
-            width = max(300, int(label.master.winfo_width()) - 24)
-            attr = f"_dashboard_{key}_wrap_width"
-            if width > 300 and abs(width - int(getattr(app, attr, 0) or 0)) >= 16:
-                label.configure(wraplength=width)
-                setattr(app, attr, width)
-                count_attr = f"_dashboard_{key}_wrap_apply_count"
-                setattr(app, count_attr, int(getattr(app, count_attr, 0) or 0) + 1)
-        except (tk.TclError, AttributeError, ValueError):
-            pass
+        if label is not None:
+            apply_status_page_width(app, key, label)
+
+
+def apply_status_page_width(app, key: str, label: tk.Label) -> None:
+    try:
+        width = max(300, int(label.master.winfo_width()) - 24)
+        attr = f"_dashboard_{key}_wrap_width"
+        if width > 300 and abs(width - int(getattr(app, attr, 0) or 0)) >= 16:
+            label.configure(wraplength=width)
+            setattr(app, attr, width)
+            count_attr = f"_dashboard_{key}_wrap_apply_count"
+            setattr(app, count_attr, int(getattr(app, count_attr, 0) or 0) + 1)
+    except (tk.TclError, AttributeError, ValueError):
+        pass

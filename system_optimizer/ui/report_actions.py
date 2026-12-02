@@ -8,6 +8,7 @@ from system_optimizer.core.cleanup_report import build_deleted_records_text
 from system_optimizer.core.report_export import export_report_bundle
 from system_optimizer.ui.dialogs import show_text_window
 from system_optimizer.utils.paths import get_desktop_path
+from system_optimizer.ui.state import ensure_operation_idle
 
 
 def show_deleted_records(app) -> None:
@@ -15,6 +16,8 @@ def show_deleted_records(app) -> None:
 
 
 def save_report(app) -> None:
+    if not ensure_operation_idle(app):
+        return
     text = app.summary_text_cache.strip()
     if not text or "작업을 시작하려면" in text:
         mb.showwarning("경고", "저장할 리포트 내용이 없습니다.")

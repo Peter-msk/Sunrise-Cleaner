@@ -2,6 +2,7 @@ from __future__ import annotations
 
 """Bounded directory inventory and extension summary for drive analysis."""
 
+import heapq
 import os
 import stat
 import threading
@@ -10,7 +11,7 @@ from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional, Tuple
 
 from system_optimizer.config import EXT_GROUPS, SKIP_DIR_NAMES
-from system_optimizer.utils.filesystem import is_reparse_stat
+from system_optimizer.utils.filesystem import is_reparse_or_symlink_stat, stat_no_follow
 
 ProgressCB = Callable[[str, int, int, int, int, int], None]
 
@@ -31,19 +32,46 @@ def scan_directory_detailed(start_path: str, cancel_token: threading.Event, prog
     total_size = 0
     total_files = 0
     total_dirs = 0
-    ext_stats: Dict[str, int] = {}
-    top_level_sizes: Dict[str, int] = {}
+    grouped_stats: Dict[str, int] = {}
+    top_heap: list[tuple[int, int, str]] = []
     processed = 0
-    last_emit = time.time()
+    last_emit = time.monotonic()
+    last_emitted_count = 0
     processed_roots = 0
     top_level_entries: List[Tuple[str, bool, int]] = []
+
+    def safe_directory(path: str) -> bool:
+        try:
+            st = stat_no_follow(path)
+            return stat.S_ISDIR(st.st_mode) and not is_reparse_or_symlink_stat(st)
+        except OSError:
+            return False
+
+    def record_top(path: str, size: int) -> None:
+        # Keep only the ten largest roots; earlier enumeration wins size ties.
+        item = (size, -processed_roots, path)
+        if len(top_heap) < 10:
+            heapq.heappush(top_heap, item)
+        elif item > top_heap[0]:
+            heapq.heapreplace(top_heap, item)
+
+    def record_type(name: str, size: int) -> None:
+        label = EXT_GROUPS.get(os.path.splitext(name)[1].lower(), "기타")
+        grouped_stats[label] = grouped_stats.get(label, 0) + size
+
+    if cancel_token.is_set() or not safe_directory(start_path):
+        if progress_cb:
+            progress_cb(start_path, 0, 0, 0, 0, 0)
+        return 0, 0, 0, {}, []
 
     try:
         with os.scandir(start_path) as it:
             for entry in it:
+                if cancel_token.is_set():
+                    break
                 try:
                     st = entry.stat(follow_symlinks=False)
-                    if is_reparse_stat(st):
+                    if is_reparse_or_symlink_stat(st):
                         continue
                     is_dir = stat.S_ISDIR(st.st_mode)
                     is_file = stat.S_ISREG(st.st_mode)
@@ -59,12 +87,14 @@ def scan_directory_detailed(start_path: str, cancel_token: threading.Event, prog
     total_roots = len(top_level_entries)
 
     def emit_progress(current_path: str) -> None:
-        nonlocal last_emit
+        nonlocal last_emit, last_emitted_count
         if not progress_cb:
             return
-        if processed % 250 == 0 or time.time() - last_emit > 0.25:
+        now = time.monotonic()
+        if processed - last_emitted_count >= 250 or now - last_emit >= 0.25:
             progress_cb(current_path, total_size, total_files, total_dirs, processed_roots, total_roots)
-            last_emit = time.time()
+            last_emit = now
+            last_emitted_count = processed
 
     for root_path, is_dir, root_size in top_level_entries:
         if cancel_token.is_set():
@@ -76,6 +106,9 @@ def scan_directory_detailed(start_path: str, cancel_token: threading.Event, prog
                 if cancel_token.is_set():
                     break
                 current = stack.pop()
+                # A queued directory may have become a link/reparse point.
+                if not safe_directory(current):
+                    continue
                 try:
                     with os.scandir(current) as it:
                         for entry in it:
@@ -83,7 +116,7 @@ def scan_directory_detailed(start_path: str, cancel_token: threading.Event, prog
                                 break
                             try:
                                 st = entry.stat(follow_symlinks=False)
-                                if is_reparse_stat(st):
+                                if is_reparse_or_symlink_stat(st):
                                     continue
                                 if stat.S_ISDIR(st.st_mode):
                                     if entry.name.lower() in SKIP_DIR_NAMES:
@@ -96,33 +129,25 @@ def scan_directory_detailed(start_path: str, cancel_token: threading.Event, prog
                                     total_size += st.st_size
                                     total_files += 1
                                     processed += 1
-                                    ext = os.path.splitext(entry.name)[1].lower()
-                                    ext_stats[ext] = ext_stats.get(ext, 0) + st.st_size
+                                    record_type(entry.name, st.st_size)
                                     emit_progress(entry.path)
                             except Exception:
                                 pass
                 except Exception:
                     pass
-            top_level_sizes[root_path] = max(0, total_size - root_size_before)
+            record_top(root_path, max(0, total_size - root_size_before))
         else:
             size = root_size
             total_size += size
             total_files += 1
             processed += 1
-            top_level_sizes[root_path] = size
-            ext = os.path.splitext(root_path)[1].lower()
-            ext_stats[ext] = ext_stats.get(ext, 0) + size
-            emit_progress(root_path)
+            record_top(root_path, size)
+            record_type(root_path, size)
         processed_roots += 1
-        if progress_cb:
-            progress_cb(root_path, total_size, total_files, total_dirs, processed_roots, total_roots)
+        emit_progress(root_path)
 
     if progress_cb:
         progress_cb(start_path, total_size, total_files, total_dirs, processed_roots, total_roots)
 
-    grouped_stats: Dict[str, int] = {}
-    for ext, size in ext_stats.items():
-        label = EXT_GROUPS.get(ext, "기타")
-        grouped_stats[label] = grouped_stats.get(label, 0) + size
-    top_items = sorted(top_level_sizes.items(), key=lambda x: x[1], reverse=True)[:10]
+    top_items = [(path, size) for size, _order, path in sorted(top_heap, reverse=True)]
     return total_size, total_files, total_dirs, grouped_stats, top_items

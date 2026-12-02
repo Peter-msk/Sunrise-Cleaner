@@ -5,14 +5,18 @@ import tkinter.messagebox as mb
 
 from system_optimizer.core.security_scan import DefenderScanResult, defender_command, run_windows_defender_quick_scan
 from system_optimizer.ui.dialogs import show_text_window
+from system_optimizer.ui.state import operation_running
+from system_optimizer.ui.task_lifecycle import closing, registry, start_worker
 
 
 def run_defender_quick_scan(app) -> None:
     """Start the vendor Defender scan only after an explicit user decision."""
+    if closing(app):
+        return
     if getattr(app, "defender_scan_running", False):
         mb.showinfo("Defender 빠른 검사", "이미 Defender 빠른 검사가 실행 중입니다.")
         return
-    if getattr(app, "worker", None) is not None and app.worker.is_alive():
+    if operation_running(app):
         mb.showwarning("작업 실행 중", "현재 최적화 작업이 끝난 뒤 Defender 빠른 검사를 시작하세요.")
         return
     if not defender_command():
@@ -30,6 +34,8 @@ def run_defender_quick_scan(app) -> None:
     ):
         return
 
+    if operation_running(app):
+        return
     app.defender_scan_running = True
     if getattr(app, "btn_stop", None) is not None:
         app.btn_stop.configure(state="normal")
@@ -48,7 +54,10 @@ def run_defender_quick_scan(app) -> None:
         except Exception as exc:
             app.ui_queue.put(("defender_scan_error", str(exc)))
 
-    threading.Thread(target=worker, name="SunriseDefenderQuickScan", daemon=True).start()
+    try:
+        app._defender_task = start_worker(app, threading.Thread(target=worker, name="SunriseDefenderQuickScan", daemon=False), "Defender 검사", cancel=cancel_token, pending_ui=True)
+    except Exception as exc:
+        handle_defender_scan_error(app, str(exc))
 
 
 def handle_defender_scan_progress(app, payload: object) -> None:
@@ -60,32 +69,45 @@ def handle_defender_scan_progress(app, payload: object) -> None:
 
 
 def handle_defender_scan_result(app, result: object) -> None:
-    app.defender_scan_running = False
-    app.defender_cancel_token = None
-    if getattr(app, "btn_stop", None) is not None and not (getattr(app, "worker", None) and app.worker.is_alive()):
-        app.btn_stop.configure(state="disabled")
-    if not isinstance(result, DefenderScanResult):
-        app.workflow_status_var.set("Defender 검사 결과 형식 오류")
-        mb.showerror("Defender 빠른 검사", "검사 결과 형식을 확인하지 못했습니다.")
-        return
-    app.workflow_status_var.set("Defender 빠른 검사 완료 · Windows 보안에서 상세 결과 확인")
-    app.logger.log(result.message, "SUCCESS" if result.ok else "WARN")
-    lines = [
-        result.message,
-        f"상태: {result.status} / 반환 코드: {result.return_code} / 경과: {result.elapsed_seconds:.1f}초",
-        "",
-        "이 기능은 Microsoft Defender의 공식 빠른 검사만 실행하며, Sunrise Cleaner가 악성코드 판정을 대신하지 않습니다.",
-    ]
-    if result.output.strip():
-        lines.extend(["", "[MpCmdRun 출력 일부]", result.output])
-    show_text_window(app, "Defender 빠른 검사 결과", "\n".join(lines))
+    try:
+        if not getattr(app, "defender_scan_running", True):
+            return
+        app.defender_scan_running = False
+        app.defender_cancel_token = None
+        if getattr(app, "btn_stop", None) is not None and not (getattr(app, "worker", None) and app.worker.is_alive()):
+            app.btn_stop.configure(state="disabled")
+        if closing(app):
+            return
+        if not isinstance(result, DefenderScanResult):
+            app.workflow_status_var.set("Defender 검사 결과 형식 오류")
+            mb.showerror("Defender 빠른 검사", "검사 결과 형식을 확인하지 못했습니다.")
+            return
+        app.workflow_status_var.set("Defender 빠른 검사 완료 · Windows 보안에서 상세 결과 확인")
+        app.logger.log(result.message, "SUCCESS" if result.ok else "WARN")
+        lines = [
+            result.message,
+            f"상태: {result.status} / 반환 코드: {result.return_code} / 경과: {result.elapsed_seconds:.1f}초",
+            "",
+            "이 기능은 Microsoft Defender의 공식 빠른 검사만 실행하며, Sunrise Cleaner가 악성코드 판정을 대신하지 않습니다.",
+        ]
+        if result.output.strip():
+            lines.extend(["", "[MpCmdRun 출력 일부]", result.output])
+        show_text_window(app, "Defender 빠른 검사 결과", "\n".join(lines))
+    finally:
+        registry(app).finish(vars(app).pop("_defender_task", None))
 
 
 def handle_defender_scan_error(app, message: str) -> None:
-    app.defender_scan_running = False
-    app.defender_cancel_token = None
-    if getattr(app, "btn_stop", None) is not None and not (getattr(app, "worker", None) and app.worker.is_alive()):
-        app.btn_stop.configure(state="disabled")
-    app.workflow_status_var.set("Defender 빠른 검사 실패 · 로그 확인")
-    app.logger.log(f"Defender 빠른 검사 실패: {message}", "ERROR")
-    mb.showerror("Defender 빠른 검사 실패", message)
+    try:
+        if not getattr(app, "defender_scan_running", True):
+            return
+        app.defender_scan_running = False
+        app.defender_cancel_token = None
+        if getattr(app, "btn_stop", None) is not None and not (getattr(app, "worker", None) and app.worker.is_alive()):
+            app.btn_stop.configure(state="disabled")
+        app.workflow_status_var.set("Defender 빠른 검사 실패 · 로그 확인")
+        app.logger.log(f"Defender 빠른 검사 실패: {message}", "ERROR")
+        if not closing(app):
+            mb.showerror("Defender 빠른 검사 실패", message)
+    finally:
+        registry(app).finish(vars(app).pop("_defender_task", None))

@@ -50,7 +50,7 @@ class DriveSpaceDetailsDialog:
         self.top_trees: dict[str, ttk.Treeview] = {}
         analyses = getattr(app, "last_directory_analysis", {}) or {}
         for drive in drives:
-            page = tk.Frame(notebook, bg="white")
+            page = tk.Frame(self.notebook, bg="white")
             self.notebook.add(page, text=drive)
             summary = analyses.get(drive)
             if summary is None:
@@ -150,6 +150,10 @@ def _drive_roots(drives: tuple[str, ...]) -> tuple[str, ...]:
     return tuple(f"{drive}\\" for drive in drives)
 
 
+from system_optimizer.ui.state import operation_running
+from system_optimizer.ui.task_lifecycle import closing, registry, start_worker
+
+
 class DriveActionCenterDialog:
     """Executable, non-admin drive actions derived from the latest drive analysis."""
 
@@ -162,6 +166,8 @@ class DriveActionCenterDialog:
         self._poll_after_id: str | None = None
         self._closing = False
         self._busy = False
+        self._task = None
+        self._close_requested = False
         self.window, body = create_popup_window(
             app,
             "드라이브 작업 센터",
@@ -289,6 +295,9 @@ class DriveActionCenterDialog:
                     ratio, text = payload  # type: ignore[misc]
                     self.progress_var.set(max(0.0, min(100.0, float(ratio) * 100.0)))
                     self.status_var.set(str(text))
+                elif kind in {"result", "error"} and self.worker is not None and self.worker.is_alive():
+                    self._worker_events.put((kind, payload))
+                    break
                 elif kind == "result":
                     result, label = payload  # type: ignore[misc]
                     self._finish_scan(result, str(label))
@@ -296,7 +305,13 @@ class DriveActionCenterDialog:
                     self._fail_scan(str(payload))
         except queue.Empty:
             pass
-        if (self.worker is not None and self.worker.is_alive()) or not self._worker_events.empty():
+        except Exception as exc:
+            self.cancel_token.set()
+            self.app.logger.log(f"파일 분석 결과 처리 오류: {exc}", "ERROR")
+            self._fail_scan(str(exc))
+        if self._close_requested and not self._busy and not (self.worker and self.worker.is_alive()):
+            self._request_close()
+        elif self._busy or (self.worker is not None and self.worker.is_alive()) or not self._worker_events.empty():
             self._schedule_worker_poll()
 
     def _on_destroy(self, event=None) -> None:
@@ -304,9 +319,15 @@ class DriveActionCenterDialog:
             return
         self._closing = True
         self.cancel_token.set()
+        registry(self.app).finish(self._task)
+        self._task = None
         self._poll_after_id = None
 
     def _request_close(self, _event=None):
+        if self._busy or (self.worker and self.worker.is_alive()):
+            self._close_requested = True
+            self._cancel()
+            return "break"
         self._closing = True
         self.cancel_token.set()
         if self._poll_after_id is not None:
@@ -361,10 +382,13 @@ class DriveActionCenterDialog:
             self._start_scan((path,), mode="all")
 
     def _start_scan(self, roots: tuple[str, ...], *, mode: str) -> None:
-        if self.worker is not None and self.worker.is_alive():
+        if closing(self.app):
+            return
+        if operation_running(self.app) or self._busy or (self.worker is not None and self.worker.is_alive()):
             messagebox.showinfo("파일 분석", "현재 분석이 끝난 뒤 다시 실행하세요.", parent=self.window)
             return
-        self.cancel_token.clear()
+        self.cancel_token = threading.Event()
+        token = self.cancel_token
         self.progress_var.set(0.0)
         self._set_busy(True)
         labels = {
@@ -400,16 +424,22 @@ class DriveActionCenterDialog:
 
         def run() -> None:
             try:
-                result = analyze_file_roots(roots, self.cancel_token, progress, **kwargs)
+                result = analyze_file_roots(roots, token, progress, **kwargs)
                 self._worker_events.put(("result", (result, labels[mode])))
             except Exception as exc:
                 self._worker_events.put(("error", str(exc)))
 
-        self.worker = threading.Thread(target=run, daemon=True)
-        self.worker.start()
+        self.worker = threading.Thread(target=run, daemon=False)
+        try:
+            self._task = start_worker(self.app, self.worker, labels[mode], cancel=token, pending_ui=True)
+        except Exception as exc:
+            self._fail_scan(str(exc))
+            return
         self._schedule_worker_poll()
 
     def _finish_scan(self, result: FileAnalysisResult, label: str) -> None:
+        registry(self.app).finish(self._task)
+        self._task = None
         self.worker = None
         self._set_busy(False)
         if not result.cancelled:
@@ -436,17 +466,22 @@ class DriveActionCenterDialog:
         self.status_var.set(
             f"{label} 완료{suffix} · 파일 {result.scanned_files:,}개 / 큰 파일 {len(result.large_files):,} / 오래된 {len(getattr(result, 'old_large_files', ())):,} / 중복 {len(result.duplicate_groups):,}"
         )
+        if closing(self.app) or self._close_requested:
+            return
         try:
             self.app.show_file_analysis_results()
         except Exception:
             pass
 
     def _fail_scan(self, message: str) -> None:
+        registry(self.app).finish(self._task)
+        self._task = None
         self.worker = None
         self._set_busy(False)
         self.progress_var.set(0.0)
         self.status_var.set("분석 실패 · 세부 내용을 확인하세요")
-        messagebox.showerror("드라이브 파일 분석", message, parent=self.window)
+        if not closing(self.app) and not self._close_requested:
+            messagebox.showerror("드라이브 파일 분석", message, parent=self.window)
 
     def _show_space_details(self) -> None:
         DriveSpaceDetailsDialog(self.app, self.drives)
@@ -462,6 +497,11 @@ class DriveActionCenterDialog:
             self.status_var.set(f"Windows 탐색기에서 드라이브 {opened}개를 열었습니다")
 
     def _start_safe_cleanup(self) -> None:
+        if closing(self.app):
+            return
+        if operation_running(self.app):
+            messagebox.showinfo("작업 실행 중", "현재 작업이 끝난 뒤 다시 실행하세요.", parent=self.window)
+            return
         panel = getattr(self.app, "drive_analysis_panel", None)
         if panel is None:
             messagebox.showwarning("임시·캐시 정리", "드라이브 분석 화면을 먼저 열어 대상 드라이브를 선택하세요.", parent=self.window)

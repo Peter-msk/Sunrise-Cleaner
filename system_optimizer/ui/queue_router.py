@@ -6,6 +6,7 @@ import tkinter as tk
 import tkinter.messagebox as mb
 
 from system_optimizer.ui.dialogs import show_text_window
+from system_optimizer.ui.task_lifecycle import closing, registry
 from system_optimizer.ui.progress import apply_delete_progress, apply_search_progress, take_latest_progress
 from system_optimizer.ui.text_views import append_log_batch
 from system_optimizer.ui.update_controller import handle_notice_display_error, handle_notice_display_result, handle_notice_monitor_error, handle_notice_monitor_result, handle_self_update_download_result, handle_self_update_error, handle_update_error, handle_update_result
@@ -48,6 +49,22 @@ def poll_queue(app) -> None:
         while processed < _QUEUE_DRAIN_MAX_MESSAGES and (time.monotonic() - start) < _QUEUE_DRAIN_TIME_BUDGET_SECONDS:
             kind, payload = app.ui_queue.get_nowait()
             processed += 1
+            if closing(app) and kind in {"show_deleted", "update_result", "update_error", "control_result", "control_error", "startup_update_gate_result", "notice_monitor_result", "notice_monitor_error", "notice_display_result", "notice_display_error", "self_update_download_result", "self_update_error"}:
+                if kind in {"update_result", "update_error"}:
+                    registry(app).finish(vars(app).pop("_manual_update_task", None))
+                elif kind in {"notice_display_result", "notice_display_error"}:
+                    registry(app).finish(vars(app).pop("_notice_display_task", None))
+                continue
+            if kind == "managed_callback":
+                callback, args, producer = payload
+                if producer is not None and producer.is_alive():
+                    app.ui_queue.put((kind, payload))
+                    break
+                try:
+                    callback(*args)
+                except Exception as exc:
+                    app.logger.log(f"작업 결과 반영 오류: {exc}", "ERROR")
+                continue
 
             if kind == "log":
                 log_lines.append(str(payload))
@@ -162,7 +179,10 @@ def poll_queue(app) -> None:
     except queue.Empty:
         pass
     except tk.TclError:
-        return
+        if not closing(app):
+            return
+    except Exception as exc:
+        app.logger.log(f"UI 이벤트 처리 오류: {exc}", "ERROR")
 
     try:
         _flush_deferred(app, log_lines, latest_summary, latest_search, latest_delete)

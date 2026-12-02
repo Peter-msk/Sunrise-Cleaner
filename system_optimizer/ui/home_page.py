@@ -425,6 +425,13 @@ def refresh_home_page(app, *, drive_usage: dict[str, tuple[int, int, int]] | Non
     if hasattr(app, "home_diagnostic_results_button"):
         app.home_diagnostic_results_button.configure(state="normal" if diagnostic_available else "disabled")
 
+    refresh_home_drive(app, drive_usage=drive_usage)
+
+
+def refresh_home_drive(app, *, drive_usage: dict[str, tuple[int, int, int]] | None = None) -> None:
+    """Update only the focused drive card, without rereading activity history."""
+    if not hasattr(app, "home_drive_title_var"):
+        return
     drive = str(getattr(app, "dashboard_focus_drive_var").get() or "C:").upper().rstrip("\\")
     if drive_usage is not None and drive in drive_usage:
         total, used, free = drive_usage[drive]

@@ -8,17 +8,20 @@ from system_optimizer.core.workflow import WorkflowManager
 from system_optimizer.core.activity_history import record_activity_run
 from system_optimizer.core.workflow_contracts import WorkflowOptions
 from system_optimizer.ui.theme import set_progress_style
+from system_optimizer.ui.state import operation_running
+from system_optimizer.ui.task_lifecycle import closing, registry, start_worker, request_shutdown
 from system_optimizer.ui.drive_recommendations import show_drive_recommendations, update_drive_recommendation_button
 from system_optimizer.utils.notifications import show_windows_notification
 from system_optimizer.core.settings_store import save_settings, settings_for_app
 
 
 def start_workflow(app, *, options_override: WorkflowOptions | None = None) -> None:
+    if closing(app):
+        return
     if getattr(app, "defender_scan_running", False):
         mb.showwarning("작업 실행 중", "Defender 빠른 검사가 끝난 뒤 다른 작업을 시작하세요.")
         return
-    worker = getattr(app, "worker", None)
-    if worker is not None and worker.is_alive():
+    if operation_running(app):
         mb.showwarning("작업 실행 중", "현재 작업이 끝난 뒤 다시 실행하세요.", parent=app)
         return
     options = WorkflowOptions.normalize(options_override) if options_override is not None else WorkflowOptions(
@@ -54,8 +57,10 @@ def start_workflow(app, *, options_override: WorkflowOptions | None = None) -> N
     ):
         return
     # Freeze the exact run contract before UI state can change during the worker lifecycle.
+    if operation_running(app):
+        return
     app.current_workflow_options = options
-    app.cancel_token.clear()
+    app.cancel_token = threading.Event()
     app.workflow_status_var.set("실행 중 · 검색과 검토 단계에서는 삭제하지 않습니다")
     progress_bar = getattr(app, "dashboard_workflow_progress", None)
     if progress_bar is not None:
@@ -139,8 +144,25 @@ def start_workflow(app, *, options_override: WorkflowOptions | None = None) -> N
         done_cb=app._done,
     )
 
-    app.worker = threading.Thread(target=app.workflow.run, args=(options,), daemon=True)
-    app.worker.start()
+    manager = app.workflow
+
+    def run() -> None:
+        try:
+            manager.run(options)
+        except Exception as exc:
+            # Covers failures before the core workflow enters its own try/finally.
+            manager.had_fatal_error = True
+            app.logger.log(f"작업 실행 오류: {exc}", "ERROR")
+            app._done(manager.cancel_token.is_set())
+
+    app.worker = threading.Thread(target=run, daemon=False)
+    app.workflow_running = True
+    try:
+        app._workflow_task = start_worker(app, app.worker, "검색·정리", cancel=app.cancel_token, pending_ui=True)
+    except Exception as exc:
+        app.workflow.had_fatal_error = True
+        app.logger.log(f"작업 스레드 시작 실패: {exc}", "ERROR")
+        on_workflow_done(app, False)
 
 
 
@@ -185,6 +207,8 @@ def _record_persistent_activity(app, interrupted: bool) -> None:
     try:
         options = getattr(app, "current_workflow_options", None)
         selected_drives = tuple(getattr(options, "disk_health_drives", ()) or ())
+        if closing(app):
+            return
         failed = bool(getattr(getattr(app, "workflow", None), "had_fatal_error", False))
         created = record_activity_run(
             status="failed" if failed else "cancelled" if interrupted else "completed",
@@ -202,6 +226,9 @@ def _record_persistent_activity(app, interrupted: bool) -> None:
 
 
 def stop_workflow(app) -> None:
+    for task in registry(app).active():
+        if task.exclusive and task.cancel is not None:
+            task.cancel.set()
     cleanup_worker = getattr(app, "drive_cleanup_worker", None)
     if cleanup_worker is not None and cleanup_worker.is_alive():
         app.cancel_token.set()
@@ -244,96 +271,96 @@ def _finish_dashboard_progress(app, phase: str, state: str, *, keep_value: bool)
     set_progress_style(bar, state)
 
 def on_workflow_done(app, interrupted: bool) -> None:
-    now = time.monotonic()
-    if app.search_started_at and app.search_finished_at is None:
-        app.search_finished_at = now
-    if app.delete_started_at and app.delete_finished_at is None:
-        app.delete_finished_at = now
-    app.btn_start.configure(state="normal")
-    focus_analyze = getattr(app, "dashboard_focus_analyze_button", None)
-    if focus_analyze is not None:
-        focus_analyze.configure(state="normal")
-    if getattr(app, "dashboard_right_start", None) is not None:
-        app.dashboard_right_start.configure(state="normal", text="선택 항목 정리 시작")
-    app.btn_stop.configure(state="disabled")
-    if app.workflow:
-        app.last_records = list(app.workflow.last_records)
-        app.last_storage_diagnostics = getattr(app.workflow, "last_storage_diagnostics", None)
-        app.last_space_recovery = getattr(app.workflow, "last_space_recovery", None)
-        app.last_security_scan = getattr(app.workflow, "last_security_scan", None)
-        app.last_performance_result = getattr(app.workflow, "last_performance_result", None)
-        app.last_system_diagnostics = getattr(app.workflow, "last_system_diagnostics", None)
-        app.last_file_analysis = getattr(app.workflow, "last_file_analysis", None)
-        app.last_directory_analysis = dict(getattr(app.workflow, "last_directory_analysis", {}) or {})
-        app.last_space_delta = getattr(app.workflow, "last_space_delta", None)
-        _record_persistent_activity(app, interrupted)
-        if getattr(app, "drive_analysis_panel", None) is not None:
-            app.drive_analysis_panel.set_results(app.last_storage_diagnostics, app.last_space_recovery)
-        app.drive_recommendations = []
-        update_drive_recommendation_button(app)
-        if hasattr(app, "refresh_dashboard"):
-            try:
-                app.refresh_dashboard()
-            except Exception:
-                pass
-    failed = bool(getattr(getattr(app, "workflow", None), "had_fatal_error", False))
-    if failed:
-        app.workflow_status_var.set("실패 · 작업 요약과 오류 로그를 확인하세요")
-        _finish_dashboard_progress(app, "작업 실패", "warn", keep_value=True)
-        mb.showerror("작업 오류", "작업 중 오류가 발생했습니다. 작업 요약과 오류 로그를 확인하세요.")
-    elif interrupted:
-        app.workflow_status_var.set("중지됨 · 삭제 결과 또는 로그 폴더에서 세부 내용을 확인하세요")
-        _finish_dashboard_progress(app, "작업 중지됨", "warn", keep_value=True)
-        mb.showinfo("작업 중지", "작업이 중지되었습니다.")
-    else:
-        _finish_dashboard_progress(app, "검사 · 정리 완료", "done", keep_value=False)
-        status = "완료 · 삭제 결과와 선택 드라이브 분석을 확인하세요"
-        message = "검색/검토 및 선택 삭제 흐름이 완료되었습니다.\n삭제 결과와 선택 드라이브 분석을 확인하세요."
-        meaningful = []
-        if getattr(app, "last_run_had_disk_health", False):
-            status += " · 드라이브 작업 센터 사용 가능"
-            message += "\n\n드라이브 분석 결과에서 대용량·중복·오래된 파일 찾기, 상위 사용처, 탐색기 열기, 임시·캐시 정리를 바로 실행할 수 있습니다."
-        if any((getattr(app, "last_security_scan", None), getattr(app, "last_system_diagnostics", None), getattr(app, "last_storage_diagnostics", None))):
-            status += " · 진단 결과 준비됨"
-            message += "\n\n보안·Windows 시스템·저장장치 상세 결과는 실행 기록의 ‘진단 결과’에서 검색·필터·CSV/JSON 내보내기로 확인할 수 있습니다."
-        if getattr(app, "last_file_analysis", None) is not None:
-            status += " · 파일 분석 결과 준비됨"
-            message += "\n\n대용량·중복 파일 분석 결과는 실행 기록의 ‘파일 분석 결과’에서 검색·정렬·CSV 내보내기로 확인할 수 있습니다."
-        app.workflow_status_var.set(status)
-        if getattr(app, "last_run_had_disk_health", False):
-            if mb.askyesno("작업 완료", message + "\n\n지금 드라이브 작업 센터를 열까요?"):
-                app.after(80, lambda: show_drive_recommendations(app))
+    if not getattr(app, "workflow_running", True):
+        return
+    try:
+        now = time.monotonic()
+        if app.search_started_at and app.search_finished_at is None:
+            app.search_finished_at = now
+        if app.delete_started_at and app.delete_finished_at is None:
+            app.delete_finished_at = now
+        app.btn_start.configure(state="normal")
+        focus_analyze = getattr(app, "dashboard_focus_analyze_button", None)
+        if focus_analyze is not None:
+            focus_analyze.configure(state="normal")
+        if getattr(app, "dashboard_right_start", None) is not None:
+            app.dashboard_right_start.configure(state="normal", text="선택 항목 정리 시작")
+        app.btn_stop.configure(state="disabled")
+        if app.workflow:
+            app.last_records = list(app.workflow.last_records)
+            app.last_storage_diagnostics = getattr(app.workflow, "last_storage_diagnostics", None)
+            app.last_space_recovery = getattr(app.workflow, "last_space_recovery", None)
+            app.last_security_scan = getattr(app.workflow, "last_security_scan", None)
+            app.last_performance_result = getattr(app.workflow, "last_performance_result", None)
+            app.last_system_diagnostics = getattr(app.workflow, "last_system_diagnostics", None)
+            app.last_file_analysis = getattr(app.workflow, "last_file_analysis", None)
+            app.last_directory_analysis = dict(getattr(app.workflow, "last_directory_analysis", {}) or {})
+            app.last_space_delta = getattr(app.workflow, "last_space_delta", None)
+            _record_persistent_activity(app, interrupted)
+            if getattr(app, "drive_analysis_panel", None) is not None:
+                app.drive_analysis_panel.set_results(app.last_storage_diagnostics, app.last_space_recovery)
+            app.drive_recommendations = []
+            update_drive_recommendation_button(app)
+            if hasattr(app, "refresh_dashboard"):
+                try:
+                    app.refresh_dashboard()
+                except Exception:
+                    pass
+        if closing(app):
+            return
+        failed = bool(getattr(getattr(app, "workflow", None), "had_fatal_error", False))
+        if failed:
+            app.workflow_status_var.set("실패 · 작업 요약과 오류 로그를 확인하세요")
+            _finish_dashboard_progress(app, "작업 실패", "warn", keep_value=True)
+            mb.showerror("작업 오류", "작업 중 오류가 발생했습니다. 작업 요약과 오류 로그를 확인하세요.")
+        elif interrupted:
+            app.workflow_status_var.set("중지됨 · 삭제 결과 또는 로그 폴더에서 세부 내용을 확인하세요")
+            _finish_dashboard_progress(app, "작업 중지됨", "warn", keep_value=True)
+            mb.showinfo("작업 중지", "작업이 중지되었습니다.")
         else:
-            mb.showinfo("작업 완료", message)
-        notifications_var = getattr(app, "notifications_var", None)
-        if notifications_var is not None and bool(notifications_var.get()):
-            try:
-                show_windows_notification(
-                    "Sunrise Cleaner 작업 완료",
-                    "검색·검토 및 사용자 승인 작업이 완료되었습니다.",
-                    getattr(app, "winfo_id", lambda: None)(),
-                )
-            except Exception:
-                pass
+            _finish_dashboard_progress(app, "검사 · 정리 완료", "done", keep_value=False)
+            status = "완료 · 삭제 결과와 선택 드라이브 분석을 확인하세요"
+            message = "검색/검토 및 선택 삭제 흐름이 완료되었습니다.\n삭제 결과와 선택 드라이브 분석을 확인하세요."
+            meaningful = []
+            if getattr(app, "last_run_had_disk_health", False):
+                status += " · 드라이브 작업 센터 사용 가능"
+                message += "\n\n드라이브 분석 결과에서 대용량·중복·오래된 파일 찾기, 상위 사용처, 탐색기 열기, 임시·캐시 정리를 바로 실행할 수 있습니다."
+            if any((getattr(app, "last_security_scan", None), getattr(app, "last_system_diagnostics", None), getattr(app, "last_storage_diagnostics", None))):
+                status += " · 진단 결과 준비됨"
+                message += "\n\n보안·Windows 시스템·저장장치 상세 결과는 실행 기록의 ‘진단 결과’에서 검색·필터·CSV/JSON 내보내기로 확인할 수 있습니다."
+            if getattr(app, "last_file_analysis", None) is not None:
+                status += " · 파일 분석 결과 준비됨"
+                message += "\n\n대용량·중복 파일 분석 결과는 실행 기록의 ‘파일 분석 결과’에서 검색·정렬·CSV 내보내기로 확인할 수 있습니다."
+            app.workflow_status_var.set(status)
+            if getattr(app, "last_run_had_disk_health", False):
+                if mb.askyesno("작업 완료", message + "\n\n지금 드라이브 작업 센터를 열까요?"):
+                    app.after(80, lambda: show_drive_recommendations(app))
+            else:
+                mb.showinfo("작업 완료", message)
+            notifications_var = getattr(app, "notifications_var", None)
+            if notifications_var is not None and bool(notifications_var.get()):
+                try:
+                    show_windows_notification(
+                        "Sunrise Cleaner 작업 완료",
+                        "검색·검토 및 사용자 승인 작업이 완료되었습니다.",
+                        getattr(app, "winfo_id", lambda: None)(),
+                    )
+                except Exception:
+                    pass
+    finally:
+        # UI owns terminal consumption. Do not admit another run before
+        # its results/history/status and modal completion have been handled.
+        app.workflow_running = False
+        app.workflow = None
+        app.worker = None
+        registry(app).finish(vars(app).pop("_workflow_task", None))
 
 
 def close_app(app) -> None:
-    workflow_running = bool(app.worker and app.worker.is_alive())
-    defender_running = bool(getattr(app, "defender_scan_running", False))
-    cleanup_running = bool(getattr(app, "drive_cleanup_worker", None) and app.drive_cleanup_worker.is_alive())
-    if workflow_running or defender_running or cleanup_running:
-        if cleanup_running:
-            label = "드라이브 정리가 진행 중입니다."
-        else:
-            label = "작업과 Defender 검사가 진행 중입니다." if workflow_running and defender_running else "Defender 빠른 검사가 진행 중입니다." if defender_running else "작업이 진행 중입니다."
-        if mb.askyesno("종료 확인", label + " 종료하시겠습니까?"):
-            app.cancel_token.set()
-            if getattr(app, "defender_cancel_token", None) is not None:
-                app.defender_cancel_token.set()
-            app.destroy()
-    else:
-        try:
-            save_settings(settings_for_app(app))
-        except Exception:
-            pass
-        app.destroy()
+    if closing(app):
+        return
+    if operation_running(app) and not mb.askyesno(
+        "종료 확인", "작업을 중지 요청하고 안전하게 종료될 때까지 기다립니다. 종료하시겠습니까?", parent=app,
+    ):
+        return
+    request_shutdown(app)

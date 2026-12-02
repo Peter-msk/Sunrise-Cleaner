@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import threading
+from system_optimizer.ui.task_lifecycle import closing, start_background, request_shutdown
 import tkinter as tk
 import tkinter.messagebox as mb
 from tkinter import ttk
@@ -15,7 +15,7 @@ def start_startup_control(app, *, ready_callback: Callable[[], None] | None = No
     The production widget tree is already constructed, but the root remains
     withdrawn until the decision is known. Network work stays off the Tk thread.
     """
-    if getattr(app, "_control_gate_started", False):
+    if closing(app) or getattr(app, "_control_gate_started", False):
         return
     app._control_gate_started = True
     app._control_gate_complete = False
@@ -32,7 +32,10 @@ def start_startup_control(app, *, ready_callback: Callable[[], None] | None = No
         app.runtime_update_status_var.set("Sunrise Control 정책 확인 중...")
     except Exception:
         pass
-    threading.Thread(target=lambda: _control_worker(app), name="SunriseControl", daemon=True).start()
+    try:
+        start_background(app, lambda: _control_worker(app), "SunriseControl")
+    except Exception as exc:
+        app.ui_queue.put(("control_error", str(exc)))
 
 
 def _control_worker(app) -> None:
@@ -129,7 +132,7 @@ class ControlPolicyDialog(tk.Toplevel):
         except Exception:
             pass
         try:
-            self.app.destroy()
+            request_shutdown(self.app)
         except Exception:
             pass
 
@@ -252,7 +255,7 @@ def finish_startup_update_check(app, *, update_available: bool, error: str = "")
             )
         finally:
             try:
-                app.destroy()
+                request_shutdown(app)
             except Exception:
                 pass
         return

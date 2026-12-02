@@ -8,9 +8,12 @@ from system_optimizer.core.support_bundle import create_support_bundle
 from system_optimizer.core.quarantine import list_quarantine_items
 from system_optimizer.core.schedule import schedule_summary
 from system_optimizer.utils.paths import get_desktop_path
+from system_optimizer.ui.state import ensure_operation_idle
 
 
 def create_support_bundle_action(app) -> None:
+    if not ensure_operation_idle(app):
+        return
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     path = os.path.join(get_desktop_path(), f"Sunrise_Cleaner_Support_{stamp}.zip")
     try:

@@ -10,7 +10,7 @@ import tkinter.messagebox as mb
 from pathlib import Path
 from datetime import datetime
 
-from system_optimizer.config import APP_DISPLAY_NAME, APP_VERSION
+from system_optimizer.config import APP_DISPLAY_NAME, APP_VERSION, SOURCE_REVISION, RUST_PORT_CHECKPOINT
 from system_optimizer.ui.main_window import ModernApp
 from system_optimizer.ui.accessibility import enable_windows_dpi_awareness
 from system_optimizer.utils.platform import is_windows, show_fatal_error
@@ -24,6 +24,8 @@ from system_optimizer.utils.notifications import show_windows_notification
 
 
 SMOKE_TEST_ARG = "--sunrise-smoke-test"
+HASH_BACKEND_SMOKE_ARG = "--sunrise-hash-backend"
+HASH_BACKEND_REPORT_ARG = "--sunrise-hash-report"
 UI_SMOKE_TEST_ARG = "--sunrise-ui-smoke-test"
 UI_SMOKE_REPORT_ARG = "--sunrise-ui-smoke-report"
 DRIVE_UI_SMOKE_TEST_ARG = "--sunrise-drive-ui-smoke"
@@ -65,6 +67,19 @@ def _run_headless_smoke() -> int:
         raise RuntimeError(
             f"embedded notice/latest fallback version mismatch: notice != v{published_version}"
         )
+    args = sys.argv[1:]
+    if HASH_BACKEND_SMOKE_ARG in args:
+        if args.count(HASH_BACKEND_SMOKE_ARG) != 1:
+            raise ValueError("Repeated hash backend smoke argument")
+        index = args.index(HASH_BACKEND_SMOKE_ARG)
+        if index + 1 >= len(args):
+            raise ValueError("Missing hash backend smoke argument")
+        if args.count(HASH_BACKEND_REPORT_ARG) != 1 or args.index(HASH_BACKEND_REPORT_ARG) + 1 >= len(args):
+            raise ValueError("Missing or repeated hash backend report argument")
+        from system_optimizer.core.hash_smoke import verify_hash_backend, write_hash_smoke_report
+        expected = args[index + 1]
+        verify_hash_backend(expected)
+        write_hash_smoke_report(Path(args[args.index(HASH_BACKEND_REPORT_ARG) + 1]), expected)
     return 0
 
 
@@ -119,6 +134,9 @@ def _write_ui_smoke_stage(path: str | None, stage: str, **fields: object) -> Non
         "pid": os.getpid(),
         "frozen": bool(getattr(sys, "frozen", False)),
         "history": history[-25:],
+        "version": APP_VERSION,
+        "source_revision": SOURCE_REVISION,
+        "checkpoint": RUST_PORT_CHECKPOINT,
     }
     payload.update(fields)
     try:
@@ -439,6 +457,10 @@ def _run_drive_ui_smoke(scale: str, report_path: str | None = None) -> int:
 
         payload = {
             "status": "FAIL" if errors else "PASS",
+            "version": APP_VERSION,
+            "source_revision": SOURCE_REVISION,
+            "checkpoint": RUST_PORT_CHECKPOINT,
+            "frozen": bool(getattr(sys, "frozen", False)),
             "scale": scale,
             "contract": "CLEANER-v3.7.6-R01-DRIVE-ACTION-CENTER",
             "synthetic_drives": list(fixed_drives),

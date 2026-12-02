@@ -9,6 +9,8 @@ from system_optimizer.config import APP_NAME, NOTICE_CHECK_INTERVAL_SECONDS, SEL
 from system_optimizer.core.notice_monitor import check_notice_and_update, fetch_notice_for_display
 from system_optimizer.core.update import UpdateInfo, check_for_updates as run_update_check, security_policy_text
 from system_optimizer.ui.dialogs import show_text_window
+from system_optimizer.ui.task_lifecycle import closing, registry, start_background, start_worker, request_shutdown
+from system_optimizer.ui.state import actual_operation_running, ensure_operation_idle
 from system_optimizer.utils.notifications import show_windows_notification
 from system_optimizer.core.self_update import (
     SelfUpdateDownloadResult,
@@ -37,9 +39,14 @@ def show_security_policy(app) -> None:
 
 
 def show_notice(app) -> None:
+    if not ensure_operation_idle(app):
+        return
     _set_update_status(app, "공지사항 확인 중...")
     app.logger.log("사용자 요청으로 공지사항을 확인합니다. 업데이트 확인과 분리된 조회입니다.", "INFO")
-    threading.Thread(target=lambda: _notice_display_worker(app), daemon=True).start()
+    try:
+        app._notice_display_task = start_worker(app, threading.Thread(target=lambda: _notice_display_worker(app), daemon=False), "공지 조회", pending_ui=True)
+    except Exception as exc:
+        app.ui_queue.put(("notice_display_error", str(exc)))
 
 
 def _notice_display_worker(app) -> None:
@@ -55,13 +62,17 @@ def _notice_display_worker(app) -> None:
 
 
 def check_for_updates(app, *, automatic: bool = False, startup_gate: bool = False) -> None:
+    if closing(app):
+        return
+    if not automatic and not startup_gate and not ensure_operation_idle(app):
+        return
     if _control_update_policy(app) == "block":
         if startup_gate:
             app.ui_queue.put(("startup_update_gate_result", {"update_available": False, "error": ""}))
         elif not automatic:
             mb.showinfo("업데이트 확인", "Sunrise Control 정책에 따라 현재 업데이트 확인이 비활성화되어 있습니다.", parent=app)
         return
-    if getattr(app, "_update_check_inflight", False):
+    if getattr(app, "_update_check_inflight", False) or vars(app).get("_mandatory_gate_pending", False):
         return
     app._update_check_inflight = True
     app._update_check_context = {"automatic": bool(automatic), "startup_gate": bool(startup_gate)}
@@ -70,7 +81,13 @@ def check_for_updates(app, *, automatic: bool = False, startup_gate: bool = Fals
         app.logger.log("자동 업데이트 확인을 시작합니다. 새 버전 발견 시 필수 업데이트 창을 표시합니다.", "INFO")
     else:
         app.logger.log("사용자 요청으로 업데이트 정보를 확인합니다.", "INFO")
-    threading.Thread(target=lambda: _update_check_worker(app), daemon=True).start()
+    try:
+        if automatic or startup_gate:
+            start_background(app, lambda: _update_check_worker(app), "자동 업데이트 확인")
+        else:
+            app._manual_update_task = start_worker(app, threading.Thread(target=lambda: _update_check_worker(app), daemon=False), "업데이트 확인", pending_ui=True)
+    except Exception as exc:
+        app.ui_queue.put(("update_error", str(exc)))
 
 
 def _update_check_worker(app) -> None:
@@ -92,7 +109,7 @@ def _self_update_download_worker(app, info: UpdateInfo) -> None:
 def start_self_update_download(app, info: UpdateInfo) -> None:
     _set_update_status(app, "업데이트 파일 다운로드·검증 중...")
     app.logger.log("사용자 승인으로 새 단일 실행파일 다운로드를 시작합니다.", "INFO")
-    threading.Thread(target=lambda: _self_update_download_worker(app, info), daemon=True).start()
+    start_worker(app, threading.Thread(target=lambda: _self_update_download_worker(app, info), daemon=False), "업데이트 다운로드")
 
 
 class MandatoryUpdateDialog(tk.Toplevel):
@@ -166,13 +183,18 @@ class MandatoryUpdateDialog(tk.Toplevel):
         self.focus_force()
 
     def begin_update(self) -> None:
-        if self.busy:
+        if self.busy or actual_operation_running(self.app) or closing(self.app):
+            if not self.busy and not closing(self.app):
+                mb.showinfo("작업 실행 중", "현재 작업이 안전하게 끝난 후 업데이트를 진행하세요.", parent=self)
             return
         self.busy = True
         self.update_button.configure(state="disabled")
         self.status_var.set("업데이트 파일을 다운로드하고 무결성을 검증하고 있습니다...")
         record_update_decision(approved=True, phase="download", latest_version=self.info.latest_version)
-        start_self_update_download(self.app, self.info)
+        try:
+            start_self_update_download(self.app, self.info)
+        except Exception as exc:
+            self.set_error(str(exc))
 
     def set_error(self, message: str) -> None:
         self.busy = False
@@ -201,9 +223,21 @@ class MandatoryUpdateDialog(tk.Toplevel):
         except Exception:
             pass
         try:
-            self.app.destroy()
+            request_shutdown(self.app)
         except Exception:
             pass
+
+
+def _defer_mandatory_update(app, info):
+    if closing(app):
+        return
+    # Existing operation may still require its selection modal. Do not steal
+    # its grab. Prevent new operations while the mandatory gate is pending.
+    app._mandatory_gate_pending = True
+    if actual_operation_running(app) or app.grab_current() is not None:
+        app.after(100, lambda: _defer_mandatory_update(app, info))
+        return
+    _show_mandatory_update_dialog(app, info)
 
 
 def _show_mandatory_update_dialog(app, info: UpdateInfo) -> MandatoryUpdateDialog:
@@ -231,7 +265,7 @@ def _show_mandatory_update_dialog(app, info: UpdateInfo) -> MandatoryUpdateDialo
 
 
 def start_notice_monitor(app) -> None:
-    if getattr(app, "_notice_monitor_started", False):
+    if closing(app) or getattr(app, "_notice_monitor_started", False):
         return
     if _control_update_policy(app) == "block":
         return
@@ -241,9 +275,12 @@ def start_notice_monitor(app) -> None:
 
 
 def _run_notice_monitor_once(app, initial: bool = False) -> None:
-    if not app.winfo_exists():
+    if closing(app) or not app.winfo_exists():
         return
-    threading.Thread(target=lambda: _notice_monitor_worker(app, initial), daemon=True).start()
+    try:
+        start_background(app, lambda: _notice_monitor_worker(app, initial), "자동 공지 확인")
+    except Exception as exc:
+        app.ui_queue.put(("notice_monitor_error", str(exc)))
 
 
 def _notice_monitor_worker(app, initial: bool) -> None:
@@ -255,6 +292,8 @@ def _notice_monitor_worker(app, initial: bool) -> None:
 
 
 def schedule_next_notice_check(app) -> None:
+    if closing(app):
+        return
     try:
         app.after(NOTICE_CHECK_INTERVAL_SECONDS * 1000, lambda: _run_notice_monitor_once(app, initial=False))
     except Exception:
@@ -306,84 +345,96 @@ def handle_notice_monitor_error(app, message: str) -> None:
 
 
 def handle_update_result(app, payload: object) -> None:
-    context = getattr(app, "_update_check_context", {}) or {}
-    app._update_check_inflight = False
-    app._update_check_context = None
-    automatic = bool(context.get("automatic", False))
-    startup_gate = bool(context.get("startup_gate", False))
     try:
-        info = payload.get("info") if isinstance(payload, dict) and "info" in payload else payload
-        if not isinstance(info, UpdateInfo):
-            raise TypeError("업데이트 확인 결과 형식이 올바르지 않습니다.")
+        context = getattr(app, "_update_check_context", {}) or {}
+        app._update_check_inflight = False
+        app._update_check_context = None
+        automatic = bool(context.get("automatic", False))
+        startup_gate = bool(context.get("startup_gate", False))
+        try:
+            info = payload.get("info") if isinstance(payload, dict) and "info" in payload else payload
+            if not isinstance(info, UpdateInfo):
+                raise TypeError("업데이트 확인 결과 형식이 올바르지 않습니다.")
 
-        latest_value = str(info.latest_version or "").strip()
-        latest_display = f"v{latest_value}" if latest_value else "확인 실패"
-        if info.update_available:
-            _set_update_status(app, f"새 버전 {latest_display} 확인됨")
-            if not str(info.download_url or "").strip():
-                raise RuntimeError("새 버전이 확인되었지만 공식 다운로드 주소가 없습니다.")
+            latest_value = str(info.latest_version or "").strip()
+            latest_display = f"v{latest_value}" if latest_value else "확인 실패"
+            if info.update_available:
+                _set_update_status(app, f"새 버전 {latest_display} 확인됨")
+                if not str(info.download_url or "").strip():
+                    raise RuntimeError("새 버전이 확인되었지만 공식 다운로드 주소가 없습니다.")
+                if startup_gate:
+                    app.ui_queue.put(("startup_update_gate_result", {"update_available": True, "error": ""}))
+                _defer_mandatory_update(app, info)
+                return
+
+            _set_update_status(app, f"최신 상태 · 현재 v{info.current_version}")
             if startup_gate:
-                app.ui_queue.put(("startup_update_gate_result", {"update_available": True, "error": ""}))
-            _show_mandatory_update_dialog(app, info)
-            return
-
-        _set_update_status(app, f"최신 상태 · 현재 v{info.current_version}")
-        if startup_gate:
-            app.ui_queue.put(("startup_update_gate_result", {"update_available": False, "error": ""}))
-        elif not automatic:
-            message = "\n".join([
-                f"현재 버전: v{info.current_version}",
-                f"확인된 최신 버전: {latest_display}",
-                "",
-                str(info.message),
-            ])
-            mb.showinfo("업데이트 확인", message, parent=app)
-    except Exception as exc:
-        _set_update_status(app, "업데이트 확인 실패 · 로그 확인")
-        if startup_gate:
-            app.ui_queue.put(("startup_update_gate_result", {"update_available": False, "error": str(exc)}))
-        elif not automatic:
-            mb.showerror("업데이트 확인 실패", str(exc), parent=app)
+                app.ui_queue.put(("startup_update_gate_result", {"update_available": False, "error": ""}))
+            elif not automatic:
+                message = "\n".join([
+                    f"현재 버전: v{info.current_version}",
+                    f"확인된 최신 버전: {latest_display}",
+                    "",
+                    str(info.message),
+                ])
+                mb.showinfo("업데이트 확인", message, parent=app)
+        except Exception as exc:
+            _set_update_status(app, "업데이트 확인 실패 · 로그 확인")
+            if startup_gate:
+                app.ui_queue.put(("startup_update_gate_result", {"update_available": False, "error": str(exc)}))
+            elif not automatic:
+                mb.showerror("업데이트 확인 실패", str(exc), parent=app)
+    finally:
+        registry(app).finish(vars(app).pop("_manual_update_task", None))
 
 
 def handle_update_error(app, message: str) -> None:
-    context = getattr(app, "_update_check_context", {}) or {}
-    app._update_check_inflight = False
-    app._update_check_context = None
-    startup_gate = bool(context.get("startup_gate", False))
-    automatic = bool(context.get("automatic", False))
-    _set_update_status(app, "업데이트 확인 실패 · 네트워크와 로그를 확인하세요")
-    app.logger.log(f"업데이트 확인 실패: {message}", "WARN")
-    if startup_gate:
-        app.ui_queue.put(("startup_update_gate_result", {"update_available": False, "error": str(message)}))
-    elif not automatic:
-        mb.showerror("업데이트 확인 실패", str(message), parent=app)
+    try:
+        context = getattr(app, "_update_check_context", {}) or {}
+        app._update_check_inflight = False
+        app._update_check_context = None
+        startup_gate = bool(context.get("startup_gate", False))
+        automatic = bool(context.get("automatic", False))
+        _set_update_status(app, "업데이트 확인 실패 · 네트워크와 로그를 확인하세요")
+        app.logger.log(f"업데이트 확인 실패: {message}", "WARN")
+        if startup_gate:
+            app.ui_queue.put(("startup_update_gate_result", {"update_available": False, "error": str(message)}))
+        elif not automatic:
+            mb.showerror("업데이트 확인 실패", str(message), parent=app)
+    finally:
+        registry(app).finish(vars(app).pop("_manual_update_task", None))
 
 
 def handle_notice_display_result(app, payload: object) -> None:
     try:
-        if not isinstance(payload, dict):
-            mb.showerror("공지사항 확인 실패", "공지사항 확인 결과 형식이 올바르지 않습니다.")
-            return
-        notice_text = str(payload.get("notice_text", "") or "").strip()
-        notice_error = str(payload.get("notice_error", "") or "").strip()
-        if not notice_text:
-            notice_text = "표시할 공지사항이 없습니다."
-        else:
-            from system_optimizer.ui.home_page import update_home_notice
-            update_home_notice(app, notice_text, source="공지사항 보기에서 확인한 notice.txt")
-        if notice_error:
-            notice_text += "\n\n※ 원격 공지사항 확인 중 문제가 있어 기본 안내를 표시했습니다."
-        _set_update_status(app, "공지사항 확인 완료")
-        show_text_window(app, f"{APP_NAME} 공지사항", notice_text)
-    except Exception as exc:
-        _set_update_status(app, "공지사항 확인 실패 · 로그 확인")
-        mb.showerror("공지사항 확인 실패", str(exc))
+        try:
+            if not isinstance(payload, dict):
+                mb.showerror("공지사항 확인 실패", "공지사항 확인 결과 형식이 올바르지 않습니다.")
+                return
+            notice_text = str(payload.get("notice_text", "") or "").strip()
+            notice_error = str(payload.get("notice_error", "") or "").strip()
+            if not notice_text:
+                notice_text = "표시할 공지사항이 없습니다."
+            else:
+                from system_optimizer.ui.home_page import update_home_notice
+                update_home_notice(app, notice_text, source="공지사항 보기에서 확인한 notice.txt")
+            if notice_error:
+                notice_text += "\n\n※ 원격 공지사항 확인 중 문제가 있어 기본 안내를 표시했습니다."
+            _set_update_status(app, "공지사항 확인 완료")
+            show_text_window(app, f"{APP_NAME} 공지사항", notice_text)
+        except Exception as exc:
+            _set_update_status(app, "공지사항 확인 실패 · 로그 확인")
+            mb.showerror("공지사항 확인 실패", str(exc))
+    finally:
+        registry(app).finish(vars(app).pop("_notice_display_task", None))
 
 
 def handle_notice_display_error(app, message: str) -> None:
-    _set_update_status(app, "공지사항 확인 실패 · 로그 확인")
-    mb.showerror("공지사항 확인 실패", str(message))
+    try:
+        _set_update_status(app, "공지사항 확인 실패 · 로그 확인")
+        mb.showerror("공지사항 확인 실패", str(message))
+    finally:
+        registry(app).finish(vars(app).pop("_notice_display_task", None))
 
 
 def _mandatory_dialog(app) -> MandatoryUpdateDialog | None:
@@ -416,19 +467,19 @@ def handle_self_update_download_result(app, result: object) -> None:
         record_update_decision(approved=True, phase="apply", latest_version=result.latest_version)
         if dialog is not None:
             dialog.set_applying(result.latest_version)
-        if launch_self_update_helper(result, restart=True):
-            app.logger.log("업데이트 적용을 위해 프로그램을 종료합니다.", "INFO")
+        def launch_after_drain():
             try:
-                app.destroy()
-            except Exception:
-                pass
-        else:
+                if launch_self_update_helper(result, restart=True):
+                    app.logger.log("업데이트 적용을 위해 프로그램을 종료합니다.", "INFO")
+                    return True
+            except Exception as exc:
+                app.logger.log(f"업데이트 도우미 실행 실패: {exc}", "ERROR")
             _set_update_status(app, "업데이트 적용 도우미 실행 실패")
             if dialog is not None:
                 dialog.set_error("업데이트 적용 도우미 실행에 실패했습니다.")
-                mb.showerror("업데이트 적용 실패", "업데이트 도우미 실행에 실패했습니다.", parent=dialog)
-            else:
-                mb.showerror("업데이트 적용 실패", "업데이트 도우미 실행에 실패했습니다.", parent=app)
+            return False
+
+        request_shutdown(app, before_exit=launch_after_drain)
     except Exception as exc:
         _set_update_status(app, "업데이트 적용 실패 · 로그 확인")
         if dialog is not None:

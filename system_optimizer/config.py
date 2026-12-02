@@ -8,13 +8,16 @@ APP_DISPLAY_NAME = "Sunrise Cleaner"
 # Sunrise Cleaner의 공식 onefile/업데이트/VersionInfo 이름은 역사적으로
 # Sunrise_cleaner.exe이며 릴리즈 간 변경하지 않는다.
 APP_EXE_NAME = "Sunrise_cleaner"
-APP_VERSION = "3.7.7"
-APP_VERSION_DISPLAY = "3.7.7"
-RELEASE_DATE = "2026-11-02"
+APP_VERSION = "3.8.0"
+APP_VERSION_DISPLAY = "3.8.0"
+RELEASE_DATE = "2026-12-02"
 RELEASE_STAGE = "FINAL"
-RELEASE_CODE_NAME = "V377_FINAL_GROUP_MANAGED_PATHS"
-SOURCE_REVISION = "SC187-V377-R02-BUILD-GATE-REUSE-UI-FIX-20261102"
+RELEASE_CODE_NAME = "V380_FINAL_RUST_HASH_SAFE_SHUTDOWN"
+SOURCE_REVISION = "SC-V380-R29-RELEASE-BUILD-20261202"
 OFFICIAL_RELEASE_ALLOWED = True
+# R28 accepted by the operator for release preparation; actual publication
+# requires the signed Windows artifact and release qualification.
+RUST_PORT_CHECKPOINT = ""
 COMPANY_NAME = "Sunrise Group"
 GROUP_FOLDER_NAME = "Sunrise Group"
 PRODUCT_FOLDER_NAME = "Sunrise Cleaner"

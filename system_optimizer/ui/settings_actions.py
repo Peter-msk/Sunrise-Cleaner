@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from datetime import datetime
@@ -17,6 +18,8 @@ from system_optimizer.core.schedule import (
 )
 from system_optimizer.core.settings_store import export_settings, save_settings, settings_for_app
 from system_optimizer.ui.accessibility import apply_font_scale
+from system_optimizer.ui.state import operation_running, ensure_operation_idle
+from system_optimizer.ui.task_lifecycle import closing, registry, start_worker, post_ui
 from system_optimizer.ui.localization import LANGUAGE_NAMES, display_language, normalize_language
 from system_optimizer.ui.popup_chrome import apply_build_test_window_visibility, bind_escape_to_close
 from system_optimizer.ui.style_scope import StyleScope, register_style_owner
@@ -49,10 +52,13 @@ class SettingsDialog(tk.Toplevel):
         super().__init__(app)
         apply_build_test_window_visibility(self, app)
         self.app = app
+        self._task = None
+        self._close_requested = False
+        self.protocol("WM_DELETE_WINDOW", self._request_close)
         self.title("Sunrise Cleaner - 운영 설정")
         self._apply_geometry()
         self.transient(app)
-        bind_escape_to_close(self)
+        bind_escape_to_close(self, self._request_close)
         register_style_owner(app, "settings-dialog", lambda: _apply_settings_styles(app))
         config = load_schedule()
         outer = ttk.Frame(self, padding=14)
@@ -96,7 +102,7 @@ class SettingsDialog(tk.Toplevel):
         self.unregister_button.pack(side="left", padx=(7, 0))
         self.save_button = ttk.Button(actions, text="저장", command=self.save, style=_SETTINGS_STYLES["button"])
         self.save_button.pack(side="right")
-        self.close_button = ttk.Button(actions, text="닫기", command=self.destroy, style=_SETTINGS_STYLES["button"])
+        self.close_button = ttk.Button(actions, text="닫기", command=self._request_close, style=_SETTINGS_STYLES["button"])
         self.close_button.pack(side="right", padx=(0, 7))
 
     def _apply_geometry(self) -> None:
@@ -128,6 +134,8 @@ class SettingsDialog(tk.Toplevel):
         )
 
     def save(self) -> None:
+        if not ensure_operation_idle(self.app, self):
+            return
         self.app.language_var.set(normalize_language(self.language_var.get()))
         self.app.notifications_var.set(bool(self.notify_var.get()))
         save_schedule(self._config())
@@ -137,31 +145,73 @@ class SettingsDialog(tk.Toplevel):
         messagebox.showinfo("설정 저장", "운영 설정을 저장했습니다.", parent=self)
 
     def register(self) -> None:
+        if not ensure_operation_idle(self.app, self):
+            return
         config = self._config()
         if not config.enabled:
             messagebox.showwarning("예약 설정", "먼저 예약 검토 사용을 선택하세요.", parent=self)
             return
         if not messagebox.askyesno("예약 등록 확인", "Windows 작업 스케줄러에 검토 알림을 등록하시겠습니까?\n자동 삭제는 등록되지 않습니다.", parent=self):
             return
-        result = register_windows_schedule(config)
-        self.schedule_status_var.set(result.message)
-        if result.ok:
-            save_schedule(config)
-            messagebox.showinfo("예약 등록", result.message, parent=self)
-        else:
-            messagebox.showwarning("예약 등록 실패", result.message, parent=self)
+        self._start_schedule_task("예약 등록", lambda: register_windows_schedule(config), config)
 
     def unregister(self) -> None:
+        if not ensure_operation_idle(self.app, self):
+            return
         if not messagebox.askyesno("예약 해제 확인", "등록된 Sunrise Cleaner 예약 검토를 해제하시겠습니까?", parent=self):
             return
-        result = unregister_windows_schedule()
-        self.schedule_status_var.set(result.message)
-        if result.ok:
-            messagebox.showinfo("예약 해제", result.message, parent=self)
-        elif not is_windows():
-            messagebox.showwarning("예약 해제", result.message, parent=self)
+        self._start_schedule_task("예약 해제", unregister_windows_schedule)
+
+    def _request_close(self):
+        if self._task is not None:
+            self._close_requested = True
+            self.schedule_status_var.set("현재 예약 작업 완료 후 닫습니다.")
+        else:
+            self.destroy()
+
+    def _start_schedule_task(self, label, operation, config=None):
+        if not ensure_operation_idle(self.app, self):
+            return
+        for button in (self.register_button, self.unregister_button, self.save_button, self.export_button):
+            button.configure(state="disabled")
+        self.schedule_status_var.set(label + " 중 · Windows 응답 대기")
+
+        def worker():
+            try:
+                result = operation()
+                if result.ok and config is not None:
+                    save_schedule(config)
+            except Exception as exc:
+                post_ui(self.app, self._schedule_finished, label, False, str(exc), terminal=True)
+            else:
+                post_ui(self.app, self._schedule_finished, label, result.ok, result.message, terminal=True)
+
+        try:
+            self._task = start_worker(self.app, threading.Thread(target=worker, daemon=False), label, pending_ui=True)
+        except Exception as exc:
+            self._schedule_finished(label, False, str(exc))
+
+    def _schedule_finished(self, label, ok, message):
+        task = self._task
+        try:
+            if not self.winfo_exists():
+                return
+            self.schedule_status_var.set(message)
+            if self._close_requested:
+                self.destroy()
+                return
+            if closing(self.app):
+                return
+            for button in (self.register_button, self.unregister_button, self.save_button, self.export_button):
+                button.configure(state="normal")
+            (messagebox.showinfo if ok else messagebox.showwarning)(label, message, parent=self)
+        finally:
+            registry(self.app).finish(task)
+            self._task = None
 
     def export(self) -> None:
+        if not ensure_operation_idle(self.app, self):
+            return
         initial = os.path.join(get_desktop_path(), f"Sunrise_Cleaner_Settings_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json")
         path = filedialog.asksaveasfilename(
             parent=self,
@@ -171,7 +221,7 @@ class SettingsDialog(tk.Toplevel):
             defaultextension=".json",
             filetypes=(("JSON", "*.json"), ("모든 파일", "*.*")),
         )
-        if not path:
+        if not path or operation_running(self.app):
             return
         try:
             self.app.language_var.set(normalize_language(self.language_var.get()))

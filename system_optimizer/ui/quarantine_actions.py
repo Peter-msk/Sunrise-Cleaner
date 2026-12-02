@@ -15,6 +15,8 @@ from system_optimizer.utils.filesystem import format_size
 from system_optimizer.utils.resources import try_apply_window_icon
 from system_optimizer.ui.style_scope import StyleScope, register_style_owner
 from system_optimizer.ui.popup_chrome import apply_build_test_window_visibility, bind_escape_to_close
+from system_optimizer.ui.state import operation_running, ensure_operation_idle
+from system_optimizer.ui.task_lifecycle import closing, registry, start_worker, post_ui
 
 
 _QUARANTINE_SCOPE = StyleScope("QuarantineCenter")
@@ -46,11 +48,14 @@ class QuarantineCenterDialog(tk.Toplevel):
         apply_build_test_window_visibility(self, master)
         self.title("Sunrise Cleaner - 격리·복원 센터")
         self.transient(master)
-        bind_escape_to_close(self)
+        bind_escape_to_close(self, self._request_close)
         self._apply_geometry(master)
         try_apply_window_icon(self)
         self._items = ()
         self._busy = False
+        self._task = None
+        self._close_requested = False
+        self.app = master.winfo_toplevel()
         owner = master.winfo_toplevel()
         register_style_owner(owner, "quarantine-center-dialog", lambda: _apply_quarantine_styles(owner))
 
@@ -93,8 +98,8 @@ class QuarantineCenterDialog(tk.Toplevel):
         self.purge_button = ttk.Button(actions, text="만료 항목 영구 삭제", command=self.purge_expired, style=_QUARANTINE_STYLES["button"])
         self.purge_button.pack(side="left", padx=(8, 0))
         ttk.Button(actions, text="새로 고침", command=self.refresh, style=_QUARANTINE_STYLES["button"]).pack(side="left", padx=(8, 0))
-        ttk.Button(actions, text="닫기", command=self.destroy, style=_QUARANTINE_STYLES["button"]).pack(side="right")
-        self.protocol("WM_DELETE_WINDOW", self.destroy)
+        ttk.Button(actions, text="닫기", command=self._request_close, style=_QUARANTINE_STYLES["button"]).pack(side="right")
+        self.protocol("WM_DELETE_WINDOW", self._request_close)
         self.tree.bind("<<TreeviewSelect>>", lambda _event: self._update_actions())
         self.refresh()
 
@@ -116,6 +121,8 @@ class QuarantineCenterDialog(tk.Toplevel):
             self.minsize(720, 400)
 
     def refresh(self) -> None:
+        if self._busy or closing(self.app):
+            return
         self._items = list_quarantine_items(include_restored=True)
         for iid in self.tree.get_children(""):
             self.tree.delete(iid)
@@ -153,29 +160,67 @@ class QuarantineCenterDialog(tk.Toplevel):
         item = self._selected_item()
         if item is None or item.status != "quarantined" or self._busy:
             return
+        if not ensure_operation_idle(self.app, self):
+            return
         if not messagebox.askyesno("복원 확인", f"다음 파일을 복원하시겠습니까?\n\n{item.original_path}", parent=self):
+            return
+        def restore():
+            result = restore_quarantine_item(item.item_id)
+            if result.status != "restored":
+                raise RuntimeError(result.detail)
+            return result.detail
+        self._start_operation("격리 파일 복원", restore)
+
+    def _request_close(self):
+        if self._busy or self._task is not None:
+            self._close_requested = True
+            self.status_var.set("현재 파일 처리가 안전하게 완료될 때까지 기다립니다.")
+        else:
+            self.destroy()
+
+    def _start_operation(self, label, operation):
+        if operation_running(self.app):
+            if not closing(self.app):
+                messagebox.showinfo("작업 실행 중", "현재 작업이 끝난 뒤 다시 실행하세요.", parent=self)
             return
         self._busy = True
         self._update_actions()
-        self.status_var.set("복원 중 · SHA-256 검증 후 원래 경로에 기록합니다")
+        self.status_var.set(label + " 중 · 안전한 완료까지 기다려 주세요")
 
-        def worker() -> None:
-            result = restore_quarantine_item(item.item_id)
+        def worker():
             try:
-                self.after(0, lambda: self._restore_finished(result.detail))
-            except tk.TclError:
-                pass
+                detail = operation()
+            except Exception as exc:
+                post_ui(self.app, self._operation_finished, label, str(exc), False, terminal=True)
+            else:
+                post_ui(self.app, self._operation_finished, label, detail, True, terminal=True)
 
-        threading.Thread(target=worker, name="sunrise-restore", daemon=True).start()
+        try:
+            self._task = start_worker(self.app, threading.Thread(target=worker, daemon=False), label, pending_ui=True)
+        except Exception as exc:
+            self._operation_finished(label, str(exc), False)
 
-    def _restore_finished(self, detail: str) -> None:
+    def _operation_finished(self, label, detail, ok):
+        task = self._task
         self._busy = False
-        if self.winfo_exists():
+        try:
+            if not self.winfo_exists():
+                return
+            if self._close_requested:
+                self.destroy()
+                return
+            if closing(self.app):
+                return
             self.refresh()
-            messagebox.showinfo("복원 결과", detail, parent=self)
+            (messagebox.showinfo if ok else messagebox.showerror)(label + " 결과", detail, parent=self)
+        finally:
+            registry(self.app).finish(task)
+            self._task = None
+            if self._close_requested and self.winfo_exists():
+                self.destroy()
 
     def purge_expired(self) -> None:
-        if self._busy:
+        if self._busy or not ensure_operation_idle(self.app, self):
             return
         if not messagebox.askyesno(
             "영구 삭제 확인",
@@ -183,9 +228,14 @@ class QuarantineCenterDialog(tk.Toplevel):
             parent=self,
         ):
             return
-        results = purge_expired_quarantine(approved=True)
-        self.refresh()
-        messagebox.showinfo("영구 삭제 결과", f"만료 항목 처리 {len(results):,}개", parent=self)
+        def purge():
+            results = purge_expired_quarantine(approved=True)
+            succeeded = sum(r.status == "purged" for r in results)
+            failed = len(results) - succeeded
+            if failed:
+                raise RuntimeError(f"영구 삭제 {succeeded:,}개 · 확인 필요 {failed:,}개")
+            return f"만료 항목 처리 {succeeded:,}개"
+        self._start_operation("만료 격리 항목 영구 삭제", purge)
 
 
 def show_quarantine_center(app) -> None:
