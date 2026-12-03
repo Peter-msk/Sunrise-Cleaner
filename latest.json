@@ -2,9 +2,9 @@
   "app_name": "Sunrise Cleaner",
   "product_id": "SUNRISE-CLEANER-WIN-DESKTOP",
   "company": "Sunrise Group",
-  "version": "3.8.0",
-  "release_url": "https://github.com/Peter-msk/Sunrise-Cleaner/releases/tag/v3.8.0",
-  "download_url": "https://github.com/Peter-msk/Sunrise-Cleaner/releases/download/v3.8.0/Sunrise_cleaner.exe",
-  "sha256": "bc27f253ffff9ffe68902acb6833d7912c6597d658ce9825bee3f729127fea41",
-  "notes": "Sunrise Cleaner v3.8.0: Rust SHA-256 엔진 통합, UI 및 파일 분석 최적화, 전역 작업 통제와 안전 종료 개선. 기존 삭제 승인·업데이트 호환 계약 유지."
+  "version": "3.8.1",
+  "release_url": "https://github.com/Peter-msk/Sunrise-Cleaner/releases/tag/v3.8.1",
+  "download_url": "https://github.com/Peter-msk/Sunrise-Cleaner/releases/download/v3.8.1/Sunrise_cleaner.exe",
+  "sha256": "9d8f2609a3bb56d57f12949f5b3340692fc3513cb538ddbb7a1ea07e7942e072",
+  "notes": "Sunrise Cleaner v3.8.1: GitHub 원본 직접 조회, 원격 확인 실패 표시 개선. 기존 Rust 엔진·안전 종료·삭제 승인·업데이트 호환 계약 유지."
 }
