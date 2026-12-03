@@ -15,6 +15,7 @@ from system_optimizer.config import (
     AUTO_DOWNLOAD_UPDATE,
     AUTO_EXECUTE_UPDATE,
     LEGACY_RELEASE_EXE_NAME,
+    LEGACY_BRIDGE_NOTICE_URL,
     OFFICIAL_RELEASE_EXE_NAME,
     PRODUCT_ID,
     SELF_UPDATE_MAX_EXE_BYTES,
@@ -245,7 +246,7 @@ def _validate_v290_bridge_manifest(data: Dict[str, Any]) -> Dict[str, Any]:
         raise ValueError("전환용 파일 크기 정보가 올바르지 않습니다.") from exc
     if file_size <= 0 or file_size > SELF_UPDATE_MAX_EXE_BYTES:
         raise ValueError("전환용 파일 크기가 허용 범위를 벗어났습니다.")
-    if str(data.get("notice_url", "")).strip() != UPDATE_NOTICE_URL:
+    if str(data.get("notice_url", "")).strip() not in {UPDATE_NOTICE_URL, LEGACY_BRIDGE_NOTICE_URL}:
         raise ValueError("전환용 notice_url이 공식 주소와 일치하지 않습니다.")
 
     return {
@@ -327,33 +328,18 @@ def _fetch_remote_manifest() -> tuple[Dict[str, Any], str]:
 
 def check_for_updates() -> UpdateInfo:
     """자동 다운로드·자동 실행 없이 latest.json만 확인한다."""
-    candidates: list[tuple[Dict[str, Any], str]] = []
+    # A packaged manifest describes a past release, not today's remote state.
     try:
-        candidates.append(_fetch_remote_manifest())
+        manifest, source = _fetch_remote_manifest()
     except Exception:
-        pass
-
-    # A stale GitHub Pages file must not hide a newer manifest embedded in the
-    # executable.  This is especially useful during a versioned release
-    # publication window; the highest validated version wins, while the
-    # remote manifest remains preferred when both versions are equal.
-    try:
-        packaged = _read_packaged_manifest()
-        if packaged is not None:
-            candidates.append((packaged, "packaged latest.json fallback"))
-    except Exception:
-        pass
-
-    if not candidates:
         return UpdateInfo(
             current_version=APP_VERSION,
             latest_version="",
             update_available=False,
             source=UPDATE_MANIFEST_URL,
-            message="최신 버전 정보를 확인하지 못했습니다.",
+            message="원격 최신 버전 정보를 확인하지 못했습니다. 네트워크 또는 게시 상태를 확인하세요.",
         )
 
-    manifest, source = max(candidates, key=lambda item: parse_version(str(item[0].get("version", ""))))
     latest_version = str(manifest["version"])
     available = is_newer_version(latest_version, APP_VERSION)
     return UpdateInfo(
@@ -361,7 +347,9 @@ def check_for_updates() -> UpdateInfo:
         latest_version=latest_version,
         update_available=available,
         source=source,
-        message="새 버전을 사용할 수 있습니다." if available else "현재 버전이 최신입니다.",
+        message=("새 버전을 사용할 수 있습니다." if available else
+                 "현재 버전이 최신입니다." if parse_version(latest_version) == parse_version(APP_VERSION) else
+                 "현재 설치 버전이 원격 게시 버전보다 높습니다."),
         release_url=str(manifest["release_url"]),
         download_url=str(manifest["download_url"]),
         notes=str(manifest["notes"]),

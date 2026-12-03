@@ -305,7 +305,7 @@ def handle_notice_monitor_result(app, result: object) -> None:
         notice_text = str(getattr(result, "notice_text", "") or "").strip()
         if notice_text:
             from system_optimizer.ui.home_page import update_home_notice
-            source = "원격 notice.txt 확인됨" if str(getattr(result, "source", "") or "").strip() else "notice.txt 확인됨"
+            source = "원격 공지 확인 실패 가능 · 확인된 안내" if not getattr(result, "ok", True) else "원격 notice.txt 확인됨"
             update_home_notice(app, notice_text, source=source)
         latest = str(getattr(result, "latest_version", "") or "").strip()
         update_available = bool(getattr(result, "update_available", False))
@@ -320,6 +320,8 @@ def handle_notice_monitor_result(app, result: object) -> None:
                 existing_alive = False
             if not existing_alive and not getattr(app, "_update_check_inflight", False) and _control_update_policy(app) != "block":
                 check_for_updates(app, automatic=True, startup_gate=False)
+        elif not getattr(result, "ok", True):
+            _set_update_status(app, "공지·업데이트 원격 확인 실패")
         else:
             _set_update_status(app, "공지·업데이트 자동 확인 정상")
 
@@ -367,9 +369,13 @@ def handle_update_result(app, payload: object) -> None:
                 _defer_mandatory_update(app, info)
                 return
 
-            _set_update_status(app, f"최신 상태 · 현재 v{info.current_version}")
+            if not latest_value:
+                _set_update_status(app, "업데이트 원격 확인 실패")
+                app.logger.log(info.message, "WARN")
+            else:
+                _set_update_status(app, f"게시 버전 {latest_display} · 현재 v{info.current_version}")
             if startup_gate:
-                app.ui_queue.put(("startup_update_gate_result", {"update_available": False, "error": ""}))
+                app.ui_queue.put(("startup_update_gate_result", {"update_available": False, "error": "" if latest_value else info.message}))
             elif not automatic:
                 message = "\n".join([
                     f"현재 버전: v{info.current_version}",
@@ -420,7 +426,7 @@ def handle_notice_display_result(app, payload: object) -> None:
                 update_home_notice(app, notice_text, source="공지사항 보기에서 확인한 notice.txt")
             if notice_error:
                 notice_text += "\n\n※ 원격 공지사항 확인 중 문제가 있어 기본 안내를 표시했습니다."
-            _set_update_status(app, "공지사항 확인 완료")
+            _set_update_status(app, "원격 공지 확인 실패 · 기본 안내" if notice_error else "공지사항 확인 완료")
             show_text_window(app, f"{APP_NAME} 공지사항", notice_text)
         except Exception as exc:
             _set_update_status(app, "공지사항 확인 실패 · 로그 확인")

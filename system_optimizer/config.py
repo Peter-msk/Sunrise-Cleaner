@@ -8,12 +8,12 @@ APP_DISPLAY_NAME = "Sunrise Cleaner"
 # Sunrise Cleaner의 공식 onefile/업데이트/VersionInfo 이름은 역사적으로
 # Sunrise_cleaner.exe이며 릴리즈 간 변경하지 않는다.
 APP_EXE_NAME = "Sunrise_cleaner"
-APP_VERSION = "3.8.0"
-APP_VERSION_DISPLAY = "3.8.0"
-RELEASE_DATE = "2026-12-02"
+APP_VERSION = "3.8.1"
+APP_VERSION_DISPLAY = "3.8.1"
+RELEASE_DATE = "2026-12-03"
 RELEASE_STAGE = "FINAL"
-RELEASE_CODE_NAME = "V380_FINAL_RUST_HASH_SAFE_SHUTDOWN"
-SOURCE_REVISION = "SC-V380-R29-RELEASE-BUILD-20261202"
+RELEASE_CODE_NAME = "V381_FINAL_RAW_UPDATE"
+SOURCE_REVISION = "SC-V381-R00-RAW-UPDATE-20261203"
 OFFICIAL_RELEASE_ALLOWED = True
 # R28 accepted by the operator for release preparation; actual publication
 # requires the signed Windows artifact and release qualification.
@@ -39,9 +39,11 @@ SECURITY_POLICY_SUMMARY = "사용자 승인 / GitHub HTTPS / SHA-256·MZ / Sunri
 UPDATE_POLICY = "USER_CONFIRMED_MANDATORY_WHEN_NEWER_SINGLE_EXE_SELF_UPDATE"
 UPDATE_CHANNEL = "stable"
 UPDATE_ENABLED = True
-GITHUB_PAGES_BASE_URL = "https://peter-msk.github.io/Sunrise-Cleaner"
-UPDATE_MANIFEST_URL = "https://peter-msk.github.io/Sunrise-Cleaner/latest.json"
-UPDATE_NOTICE_URL = "https://peter-msk.github.io/Sunrise-Cleaner/notice.txt"
+GITHUB_RAW_BASE_URL = "https://raw.githubusercontent.com/Peter-msk/Sunrise-Cleaner/main"
+# Legacy notice URL is accepted as bridge metadata, never queried by v3.8.1.
+LEGACY_BRIDGE_NOTICE_URL = "https://peter-msk.github.io/Sunrise-Cleaner/notice.txt"
+UPDATE_MANIFEST_URL = f"{GITHUB_RAW_BASE_URL}/latest.json"
+UPDATE_NOTICE_URL = f"{GITHUB_RAW_BASE_URL}/notice.txt"
 UPDATE_MANIFEST_URLS = (UPDATE_MANIFEST_URL,)
 UPDATE_NOTICE_URLS = (UPDATE_NOTICE_URL,)
 UPDATE_RELEASE_URL = "https://github.com/Peter-msk/Sunrise-Cleaner"

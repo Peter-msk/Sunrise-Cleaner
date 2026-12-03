@@ -268,7 +268,7 @@ def check_notice_and_update(initial: bool = False) -> NoticeMonitorResult:
     _write_state(state)
 
     return NoticeMonitorResult(
-        ok=True,
+        ok=bool(update_info.latest_version) and not notice_error,
         changed=changed,
         should_notify=should_notify,
         update_available=update_available,
@@ -279,4 +279,5 @@ def check_notice_and_update(initial: bool = False) -> NoticeMonitorResult:
         notice_text=notice.display_text() if applies else "",
         source=f"manifest: {update_info.source} / notice: {notice_source}" + (f" / notice error: {notice_error}" if notice_error else ""),
         signature=signature,
+        error="; ".join(filter(None, [update_info.message if not update_info.latest_version else "", notice_error])),
     )
